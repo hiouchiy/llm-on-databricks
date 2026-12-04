@@ -1,111 +1,199 @@
-# 大規模言語モデル（LLM）講義 - Databricks ハンズオン（2026年版）
+# 大規模言語モデル（LLM）講義 ハンズオン教材（2026年版）
 
-大学の講義（90分）で使う、Databricks 上で LLM を動かすハンズオン教材です。Foundation Model API の基本から、Structured Output、Function Calling とエージェントループ、オープンモデルのファインチューニング、MLflow による評価までを扱います。
+大学の講義「大規模言語モデル（LLM）の理論と実践」で使うハンズオン（実際に手を動かして学ぶ演習）の教材です。
+**プログラミングや AI の経験がなくても進められる** ように、各ノートブックの中に説明を詳しく書いています。
 
-> 2025年版は [`v2025` タグ](../../tree/v2025) から参照できます。
+> 2025年版の教材は [`v2025` タグ](../../tree/v2025) から見られます。
 
-## 構成
+---
 
-| Exercise | 内容 | 実行環境 | 目安 |
-|---|---|---|---|
-| 1 | Chat Completion API の基本、システムプロンプト、Temperature、推論モデルの `reasoning_effort` | サーバーレス（CPU）環境バージョン 6 | 約3分 |
-| 2 | Structured Output による情報抽出、SQL の AI 関数（`ai_query` / `ai_classify` / `ai_extract`）でテーブルを一括処理 | サーバーレス（CPU）環境バージョン 6 | 約2.5分 |
-| 3 | Function Calling、ツールを繰り返し呼ぶエージェントループ | サーバーレス（CPU）環境バージョン 6 | 約3.5分 |
-| 4 | Hugging Face の小型モデル（Gemma 3 270M）を GPU で動かす | AI Runtime（GPU: A10）ベース環境 AI v6 | 約4分 |
-| 5 | LoRA ファインチューニング（「ござる」口調に変える） | AI Runtime（GPU: A10）ベース環境 AI v6 | 約5.5分 |
-| 6 | MLflow でファインチューニング前後のモデルを評価・比較し、Unity Catalog に登録 | AI Runtime（GPU: A10）ベース環境 AI v6 | 約9分 |
-| 7（おまけ） | LLM が書いた原稿を、日本語 TTS の Irodori-TTS で読み上げる。ボイスデザインと、蒸留モデル（40→4ステップ）の比較 | AI Runtime（GPU: A10）ベース環境 AI v6 | 約4分 |
+## このハンズオンで体験すること
 
-目安は 2026年12月4日に Free Edition で上から通しで実行したときの時間です（ライブラリのインストールを含む）。
+ChatGPT のような AI の中身は **LLM（大規模言語モデル）** と呼ばれるプログラムです。このハンズオンでは、LLM を自分のプログラムから呼び出して、次のことを試します。
 
-## 実行環境
+- LLM に質問して答えを受け取る。口調や答え方を変えてみる
+- LLM の答えを、表のような整った形（データ）で受け取る
+- LLM に「道具（ツール）」を使わせて、天気や在庫を調べさせる
+- 小さな LLM を自分で動かし、話し方を学習させて変える（講師のデモ）
+- LLM が書いた原稿を、AI の声で読み上げさせる（おまけ）
+- LLM に文章を書かせず、「どれを選ぶか」の判断だけを確率で返させる（おまけ）
 
-### Exercise 1〜3（Free Edition でそのまま動く）
-1. [Databricks Free Edition](https://www.databricks.com/jp/learn/free-edition) に登録する
-2. このリポジトリをワークスペースに取り込む（「ワークスペース」→「作成」→「Git フォルダー」に `https://github.com/hiouchiy/llm-on-databricks` を指定）
-3. ノートブックを開き、コンピュートで **サーバーレス** を選ぶ。右側の「環境」パネルで **環境バージョン 6** を選ぶ
+すべて **Databricks Free Edition**（無料で使える Databricks）の上で動きます。
 
-### Exercise 4〜7（GPU が必要）
-- コンピュートで **サーバーレス GPU（AI Runtime）**、アクセラレータ **A10**、ベース環境 **AI v6** を選ぶ
-- Free Edition では、**LinkedIn で本人確認したアカウントだけ** が AI Runtime を使えます。本人確認していない場合は、講義中は講師のデモを見て、あとで各自実行してください
-- Hugging Face のトークンは不要です（`unsloth/gemma-3-270m-it` はライセンス同意なしで取得できます）
-- Exercise 6 は Exercise 5 で保存したアダプターを使います。Exercise 5 を実行していない場合は、リポジトリ同梱の `gemma-3-270m-finetuned/` を使います
-- Exercise 7 は [Irodori-TTS](https://github.com/Aratako/Irodori-TTS)（MIT）の推論コードを GitHub から取得し、`Aratako/Irodori-TTS-v4.1-Small` と `-v4.1-Small-MF` を使います。生成した音声には電子透かし（SilentCipher）が入ります。実在の人物へのなりすましには使わないでください
+---
 
-## 使用するモデル（Exercise 1〜3）
+## 教材の一覧
 
-Free Edition で使えるオープンモデルから、毎回ランダムに1つ選びます。
+| No. | 内容 | 使うコンピューター | 講義での扱い | 時間の目安 |
+|---|---|---|---|---|
+| 1 | LLM を呼び出してみる（口調の指定、答えのばらつき、会話の続け方、「考える量」の調整） | CPU（だれでも使える） | 全員で実行 | 約5分 |
+| 2 | LLM の答えを、決まった形のデータで受け取る（Structured Output）／表のデータをまとめて処理する | CPU（だれでも使える） | 全員で実行 | 約5分 |
+| 3 | LLM に道具を使わせる（Function Calling）／道具を何度も使わせる仕組み | CPU（だれでも使える） | 全員で実行 | 約5分 |
+| 4 | 小さな LLM（Gemma 3 270M）を自分で動かす | GPU（要本人確認） | 講師のデモ | 約4分 |
+| 5 | 小さな LLM に話し方を学習させる（「ござる」口調にする） | GPU（要本人確認） | 講師のデモ | 約6分 |
+| 6 | 学習の前と後で、LLM の答えを点数で比べる | GPU（要本人確認） | 講師のデモ | 約9分 |
+| 7（おまけ） | LLM が書いた原稿を、AI の声（Irodori-TTS）で読み上げる | GPU（要本人確認） | 講師のデモ | 約4分 |
+| 8（おまけ） | LLM に文章を書かせず、判断だけを確率で受け取る（OpenJev） | CPU（だれでも使える）。GPU でも可 | 時間があれば各自 | CPU で約5分 |
 
-| エンドポイント | 種類 | Ex1 | Ex2 | Ex3 |
-|---|---|:-:|:-:|:-:|
-| `databricks-gpt-oss-120b` | 推論モデル（MoE） | ✓ | ✓ | ✓ |
-| `databricks-gpt-oss-20b` | 推論モデル（MoE） | ✓ | ✓ | ✓ |
-| `databricks-qwen3-next-80b-a3b-instruct` | 通常モデル（MoE） | ✓ | ✓ | ✓ |
-| `databricks-llama-4-maverick` | 通常モデル（MoE） | ✓ | ✓ | ✓ |
-| `databricks-gemma-3-12b` | 通常モデル | ✓ | ✓ | − |
+時間の目安は、2026年12月に Free Edition で実際に上から順に実行したときのものです。最初のインストールの時間も含みます。
 
-- `databricks-qwen35-122b-a10b` は思考の量を抑えられず、短い質問でも回答までに時間がかかるため候補から外しています
-- `databricks-gemma-3-12b` はツールの実行結果を返す2往復目（multi-turn tool calls）に対応していないため、Exercise 3 の候補から外しています
+---
 
-## 2025年版からの主な変更
+## はじめる前に知っておくとよい言葉
 
-**共通**
-- ライブラリは 2026年12月4日時点の最新版を `%pip install --upgrade` で入れる
-- OpenAI 互換クライアントを、非推奨になった `get_open_ai_client()` から `databricks_openai.DatabricksOpenAI` に変更
-- モデルごとの返り値の違い（gpt-oss / Qwen3.5 の思考ブロック）を吸収する `get_text()` を追加。2025年版のコードは、gpt-oss が選ばれると返り値の形が変わったためエラーになっていた
-
-**Exercise 1**: 推論モデルの `reasoning_effort` を比べるステップと、MLflow トレース（`mlflow.openai.autolog()`）を追加
-**Exercise 2**: `ai_query()` の `responseFormat` による構造化出力、`ai_classify` / `ai_extract` / `ai_analyze_sentiment` を追加。ストリーミングのセルを、何度実行してもやり直せるように修正
-**Exercise 3**: ツールを呼ばなくなるまで繰り返すエージェントループ（ハーネス）を追加。都市名が英語で渡されても動くようにモック関数を修正
-**Exercise 4**: バッチ推論のパディングを左詰めに修正（右詰めのままだと正しく生成できなかった）
-**Exercise 5**: 4bit 量子化をやめて BF16 で学習（270M なら GPU に余裕で載り、AI v6 には bitsandbytes が入っていない）。trl / transformers 5 の API に追従
-**Exercise 7（新規）**: LLM × 音声合成のおまけ。Foundation Model API で原稿を作り、Irodori-TTS で読み上げる。A10 で 6.5秒の音声を、通常モデル（40ステップ）は 1.14秒、蒸留モデル（4ステップ）は 0.28秒で生成した
-**Exercise 6**: ほぼ全面的に書き直し
-- 日本語向けに BLEU / ROUGE を文字単位で計算
-- 独自の LLM-as-a-Judge を MLflow 3 のスコアラー（Correctness / RelevanceToQuery / Guidelines）に置き換え
-- モデル登録を stage から Unity Catalog のエイリアス（`@champion`）に変更
-
-## 検証したバージョン（2026年12月4日）
-
-| 環境 | 主なライブラリ |
+| 言葉 | 意味 |
 |---|---|
-| サーバーレス 環境バージョン 6（Python 3.12.3） | databricks-openai 0.19.0、openai 2.54.0、databricks-sdk 0.172.0、pydantic 2.14.4、mlflow-skinny 3.18.0 |
-| AI Runtime ベース環境 AI v6（Python 3.12.3、CUDA 13.0） | torch 2.11.0+cu130（同梱）、transformers 5.26.0、accelerate 1.16.0、peft 0.22.0、trl 1.19.0、datasets 5.2.0、mlflow 3.18.0、evaluate 0.4.6、sacrebleu 2.6.0、rouge-score 0.1.2、bert-score 0.3.13、huggingface_hub 2.5.0 |
+| LLM（大規模言語モデル） | 大量の文章を学習して、文章の続きを作れるようになった AI。ChatGPT などの中身にあたる |
+| プロンプト | LLM に渡す指示や質問の文章 |
+| Databricks | データの分析や AI の開発をするためのサービス。ブラウザだけで使える |
+| ノートブック | 説明の文章と、プログラム（コード）を交互に並べて書ける画面。上から順に実行しながら進める |
+| セル | ノートブックの中の1つ1つの枠。コードのセルを選んで **Shift + Enter** を押すと実行される |
+| CPU / GPU | どちらもコンピューターの計算をする部品。GPU は同じ種類の計算を大量に同時にこなすのが得意で、AI の計算が速くなる |
+| サーバーレス | 自分でコンピューターを用意しなくても、Databricks が計算用のコンピューターを貸してくれる仕組み |
 
-- Exercise 7 は AI v6 の torch 2.11 に合わせて torchaudio 2.11.0（cu130）を入れます。Irodori-TTS が使う `descript-audiotools` は古い protobuf を要求するので `--no-deps` で入れ、tensorboard に合わせて `protobuf>=6.33.6` に上げています
-- openai は最新が 3.x ですが、`databricks-openai` が `openai<3` を要求するため 2.54.0 になります
-- torch は AI v6 に同梱の 2.11.0+cu130 を使います（CUDA のビルドを合わせるためと、授業中に数GBのダウンロードが発生するのを避けるため）
+ほかの言葉は、各ノートブックの中で出てきたときに説明しています。
 
-## Free Edition での制約と回避方法
+---
+
+## はじめ方
+
+### 1. Databricks Free Edition に登録する
+1. [Databricks Free Edition のページ](https://www.databricks.com/jp/learn/free-edition) を開き、「無料でサインアップ」を押します
+2. メールアドレスを入力すると、確認のコードがメールで届きます。そのコードを入力すると、自分専用の Databricks（ワークスペース）ができます
+3. 画面が英語のときは、右上の自分のアイコン → 「Settings」→「User」の「Preferences」→「Language」で日本語に変えられます
+
+### 2. この教材を Databricks に取り込む
+1. 画面左のメニューから **ワークスペース** を開きます
+2. 右上の **作成** → **Git フォルダー** を選びます
+3. 「Git リポジトリの URL」に `https://github.com/hiouchiy/llm-on-databricks` を入れて **作成** を押します
+4. `llm-on-databricks` というフォルダができ、その中に `Exercise1` 〜 `Exercise8` のノートブックが入ります
+
+### 3. ノートブックを開いて実行する（Exercise 1〜3、8）
+1. `Exercise1` を開きます
+2. 画面右上の **接続** を押し、**サーバーレス** を選びます
+3. 画面右端の **環境** のアイコンを押してパネルを開き、**環境バージョン** を **6** にして **適用** を押します
+4. ノートブックの説明を読みながら、セルを **上から順に1つずつ** 実行します（セルを選んで Shift + Enter）
+
+途中のセルから実行すると、前のセルで用意したものが見つからずにエラー（`NameError`）になります。そのときは、いちばん上のセルからやり直してください。
+
+### 4. GPU を使うノートブック（Exercise 4〜7）
+- Exercise 4〜7 は GPU が必要です。Free Edition では、**LinkedIn のアカウントで本人確認をした人だけ** が GPU を使えます
+- 本人確認していない人は、講義中は講師のデモを見てください。本人確認ができたら、講義のあとで各自実行できます
+- GPU を使うときは、**接続** で **サーバーレス GPU** を選び、アクセラレータ（GPU の種類）を **A10**、環境パネルのベース環境を **AI v6** にします
+
+---
+
+## うまく動かないとき
+
+| 困ったこと | 考えられる原因と対処 |
+|---|---|
+| `NameError` が出る | 前のセルを実行していません。いちばん上のセルから順に実行し直してください |
+| `ModuleNotFoundError` が出る | 最初の「ライブラリのインストール」のセルを実行していないか、途中で Python が再起動されています。上から順に実行し直してください |
+| インストールのセルで赤い文字（警告）が出る | 多くは問題のない表示です。セルが最後まで終われば、そのまま次に進んでください |
+| LLM の答えが空になる、途中で切れる | 「考える」タイプの LLM（推論モデル）が、考えるだけで答えの長さの上限（`max_tokens`）に達した可能性があります。その数字を大きくして実行し直してください |
+| GPU を選べない | Free Edition の GPU は、LinkedIn で本人確認したアカウントだけが使えます |
+| しばらく待っても終わらない | 初回はモデルのダウンロードに数分かかります。それでも終わらないときは、セルを止めて（■ボタン）実行し直してください |
+| 「1日の利用上限」に関するメッセージが出る | Free Edition には1日に使える計算量の上限があります。翌日にもう一度試してください |
+
+---
+
+## Exercise 1〜3 で使う LLM
+
+Databricks の **Foundation Model API**（Databricks が用意している LLM を、プログラムから呼び出せるサービス）で、Free Edition でも使える次のモデルから、実行のたびにランダムに1つ選びます。
+
+| モデル（エンドポイント名） | 開発元 | 種類 | Ex1 | Ex2 | Ex3 |
+|---|---|---|:-:|:-:|:-:|
+| `databricks-gpt-oss-120b` | OpenAI | 推論モデル | ✓ | ✓ | ✓ |
+| `databricks-gpt-oss-20b` | OpenAI | 推論モデル | ✓ | ✓ | ✓ |
+| `databricks-qwen3-next-80b-a3b-instruct` | Alibaba | 通常のモデル | ✓ | ✓ | ✓ |
+| `databricks-llama-4-maverick` | Meta | 通常のモデル | ✓ | ✓ | ✓ |
+| `databricks-gemma-3-12b` | Google | 通常のモデル | ✓ | ✓ | − |
+
+- **推論モデル**: 答える前に、順を追って考える過程をはさむモデル。難しい問題に強い一方で、時間がかかります
+- `databricks-qwen35-122b-a10b` も Free Edition で使えますが、考える量を抑えられず短い質問でも答えが出るまでに時間がかかるため、候補から外しています
+- `databricks-gemma-3-12b` は、道具を使った結果を受け取って会話を続けることができないため、Exercise 3 の候補から外しています
+
+---
+
+## おまけの教材で使うオープンモデルとライセンス
+
+「オープンモデル」とは、中身（モデルの重み）が公開されていて、だれでもダウンロードして動かせるモデルのことです。ただし、使ってよい範囲は **ライセンス**（利用の条件）によって決まっています。この教材では学習・研究のために使います。実際のサービスで使う場合は、それぞれのライセンスを必ず確認してください。
+
+| 教材 | 使うもの | ライセンス |
+|---|---|---|
+| Exercise 4〜6 | [Gemma 3 270M](https://huggingface.co/google/gemma-3-270m-it)（Google。教材では同じ中身の `unsloth/gemma-3-270m-it` を使用） | Gemma Terms of Use |
+| Exercise 5〜6 | 学習データ [databricks-dolly-15k-ja-gozarinnemon](https://huggingface.co/datasets/bbz662bbz/databricks-dolly-15k-ja-gozarinnemon) | CC BY-SA 3.0 |
+| Exercise 7 | [Irodori-TTS](https://github.com/Aratako/Irodori-TTS)（[v4.1-Small](https://huggingface.co/Aratako/Irodori-TTS-v4.1-Small)、[v4.1-Small-MF](https://huggingface.co/Aratako/Irodori-TTS-v4.1-Small-MF)） | MIT |
+| Exercise 8 | [SemIf（旧名 OpenJev）](https://github.com/TheoLeeCJ/SemIf-OpenJev) | MIT |
+| Exercise 8 | [Qwen3.5-4B](https://huggingface.co/Qwen/Qwen3.5-4B) と、その [GGUF 版](https://huggingface.co/bartowski/Qwen_Qwen3.5-4B-GGUF) | Apache 2.0 |
+
+- Exercise 7 で作った音声には、AI が作ったことが後から分かる **電子透かし**（SilentCipher）が入ります。実在の人の声をまねて、本人になりすますような使い方はしないでください
+- SemIf は個人の研究プロジェクトで、TypeSafe AI 社の Jev とは関係ありません
+
+---
+
+## 講師・教材を管理する人向けの情報
+
+### 実行環境とバージョン（2026年12月に検証）
+
+| 環境 | 使ったノートブック | 主なライブラリ |
+|---|---|---|
+| サーバーレス 環境バージョン 6（Python 3.12.3） | Ex1〜3、Ex8（CPU） | databricks-openai 0.19.0、openai 2.54.0、databricks-sdk 0.172.0、pydantic 2.14.4、mlflow-skinny 3.18.0、llama-cpp-python（CPU 用のビルド済みパッケージ） |
+| AI Runtime（A10）ベース環境 AI v6（Python 3.12.3、CUDA 13.0） | Ex4〜7、Ex8（GPU） | torch 2.11.0+cu130（同梱）、transformers 5.26.0、accelerate 1.16.0、peft 0.22.0、trl 1.19.0、datasets 5.2.0、mlflow 3.18.0、evaluate 0.4.6、sacrebleu 2.6.0、rouge-score 0.1.2、bert-score 0.3.13、huggingface_hub 2.5.0、torchaudio 2.11.0（cu130、Ex7） |
+
+- ライブラリは基本的に `%pip install --upgrade` で最新版を入れます
+- openai は最新版が 3.x ですが、`databricks-openai` が `openai<3` を指定しているため 2.54.0 になります
+- torch は AI v6 に入っている 2.11.0+cu130 をそのまま使います（CUDA のビルドを合わせるためと、授業中に数 GB のダウンロードが発生するのを避けるため）
+- Ex7: Irodori-TTS が使う `descript-audiotools` は古い protobuf を指定しているため `--no-deps` で入れ、tensorboard に合わせて `protobuf>=6.33.6` に上げています。Irodori-TTS のコードは 2026-11-18 時点の main（`f01c08c`）に固定しています
+- Ex8: SemIf は torch 2.10 を指定しているため `--no-deps` で入れ、コードだけを使います（コミット `23cf1f3` に固定）。CPU では llama.cpp と GGUF（Q4_K_M、約 3 GB）、GPU では BF16 で動かします
+
+### 2025年版からの主な変更
+
+- **共通**
+  - ライブラリを 2026年12月時点の最新版にしました
+  - 非推奨になった `get_open_ai_client()` を、`databricks_openai.DatabricksOpenAI` に置き換えました
+  - モデルによって答えの返り方が違う点は、`get_text()` で吸収しています。2025年版のコードは、gpt-oss が選ばれると返り値の形が変わったためエラーになっていました
+  - 説明文を、技術的な背景がない学生向けに書き直しました
+- **Ex1**：推論モデルの `reasoning_effort` を比べる Step と、MLflow トレースを追加しました
+- **Ex2**
+  - `ai_query()` の `responseFormat` と、`ai_classify` / `ai_extract` / `ai_analyze_sentiment` を追加しました
+  - ストリーミングのセルを、何度実行してもやり直せるように直しました
+  - strict モードの制約についての注意書きを、実際に試した結果に合わせました（gemma-3-12b だけが `minimum` などを受け付けない）
+- **Ex3**：エージェントループ（ハーネス）を追加しました。都市名が英語で渡されても動くように、モック関数を直しました
+- **Ex4**：バッチ推論のパディングを左詰めに直しました
+- **Ex5**：4bit 量子化をやめて BF16 にし、LoRA の対象を `all-linear` にしました。trl と transformers 5 の API の変更にも合わせています
+- **Ex6**
+  - BLEU / ROUGE を文字単位で計算するようにしました
+  - 独自の LLM-as-a-Judge を、MLflow 3 のスコアラーに置き換えました
+  - モデルの登録を、stage から Unity Catalog のエイリアス（`@champion`）に変えました
+- **Ex7（新規）**：LLM × 音声合成。A10 で 6.5秒の音声を、通常モデル（40ステップ）は 1.14秒、蒸留モデル（4ステップ）は 0.28秒で生成しました
+- **Ex8（新規）**：OpenJev（SemIf + Qwen3.5-4B）。1回の判断にかかる時間は、A10 で約 0.07秒、CPU（サーバーレス）で約 30秒でした
+
+### Free Edition での制約と、その回避方法
 
 | 症状 | 原因 | 対応 |
 |---|---|---|
-| Exercise 4〜7 で GPU を選べない | Free Edition の AI Runtime は本人確認済みアカウントのみ | LinkedIn で本人確認する。できない場合は講師のデモを見る |
-| Exercise 6 で `mlflow.genai.evaluate` が失敗する | Free Edition の GPU 環境からトレースの保存先に接続できない | ノートブックではスコアラーを直接呼び、結果を `log_metrics` / `log_table` で記録している。`mlflow.genai.evaluate` の書き方は末尾に CPU 用の参考として掲載 |
-| Exercise 6 の Model Serving が作れない | Free Edition では GPU の Serving エンドポイントを作れない | コード例のみ掲載 |
-| 推論モデルの回答が途中で切れる / 空になる | 思考のトークンも `max_tokens` に含まれる | `max_tokens` を大きめにする |
-| 環境バージョン 5 以降で `dbutils.notebook.entry_point` が使えない | Py4J ゲートウェイが無効になった | `WorkspaceClient().current_user.me()` などを使う |
+| Ex4〜7 で GPU を選べない | Free Edition の AI Runtime は、本人確認済みのアカウントだけが使える | LinkedIn で本人確認する。できない場合は講師のデモを見る |
+| Ex6 で `mlflow.genai.evaluate` が失敗する | Free Edition の GPU 環境から、トレースの保存先に接続できない | スコアラーを直接呼び、結果を `log_metrics` / `log_table` で記録している。`mlflow.genai.evaluate` の書き方は、CPU 用の参考として末尾に載せている |
+| Ex6 の Model Serving を作れない | Free Edition では GPU の Serving エンドポイントを作れない | コード例のみ載せている |
+| JEV（`databricks-openjev-qwen35-4b` など）を使えない | Free Edition には提供されていない | Ex8 でオープン版（SemIf）を使う |
+| 環境バージョン 5 以降で `dbutils.notebook.entry_point` を使えない | Py4J ゲートウェイが無効になった | `WorkspaceClient().current_user.me()` などを使う |
 
-## 参考資料
+### 参考資料
 
-- [Databricks Foundation Model APIs](https://docs.databricks.com/aws/ja/machine-learning/foundation-model-apis/)
-- [サポートされているモデル](https://docs.databricks.com/aws/en/machine-learning/foundation-model-apis/supported-models)
-- [Structured Outputs](https://docs.databricks.com/aws/ja/machine-learning/model-serving/structured-outputs)
-- [Function Calling](https://docs.databricks.com/aws/ja/machine-learning/model-serving/function-calling)
-- [AI 関数](https://docs.databricks.com/aws/ja/large-language-models/ai-functions)
-- [AI Runtime（サーバーレス GPU）](https://docs.databricks.com/aws/en/machine-learning/ai-runtime/)
-- [Free Edition の制限](https://docs.databricks.com/aws/en/getting-started/free-edition-limitations)
-- [サーバーレス環境バージョン](https://docs.databricks.com/aws/en/release-notes/serverless/environment-version/)
+- [Databricks Foundation Model APIs](https://docs.databricks.com/aws/ja/machine-learning/foundation-model-apis/) / [サポートされているモデル](https://docs.databricks.com/aws/en/machine-learning/foundation-model-apis/supported-models)
+- [Structured Outputs](https://docs.databricks.com/aws/ja/machine-learning/model-serving/structured-outputs) / [Function Calling](https://docs.databricks.com/aws/ja/machine-learning/model-serving/function-calling) / [AI 関数](https://docs.databricks.com/aws/ja/large-language-models/ai-functions)
+- [AI Runtime（サーバーレス GPU）](https://docs.databricks.com/aws/en/machine-learning/ai-runtime/) / [Free Edition の制限](https://docs.databricks.com/aws/en/getting-started/free-edition-limitations) / [サーバーレス環境バージョン](https://docs.databricks.com/aws/en/release-notes/serverless/environment-version/)
 - [MLflow 3 GenAI の評価](https://mlflow.org/docs/latest/genai/eval-monitor/)
-- [Gemma 3 Model Card](https://huggingface.co/google/gemma-3-270m-it)
-- [Irodori-TTS](https://github.com/Aratako/Irodori-TTS) / [v4.1-Small](https://huggingface.co/Aratako/Irodori-TTS-v4.1-Small) / [v4.1-Small-MF](https://huggingface.co/Aratako/Irodori-TTS-v4.1-Small-MF)
+- [System One モデルの使い方（Databricks）](https://docs.databricks.com/aws/en/machine-learning/model-serving/query-systemone-models) / [Running OpenJev from SQL on Databricks（ブログ）](https://www.databricks.com/blog/running-open-jev-sql-databricks)
 - [Irodori-TTS を Databricks でサービングする例](https://github.com/hiouchiy/model-irodori-tts-on-databricks)
-- [Attention is All You Need (2017)](https://arxiv.org/abs/1706.03762)
-- [LoRA: Low-Rank Adaptation](https://arxiv.org/abs/2106.09685)
+- [Attention Is All You Need（2017）](https://arxiv.org/abs/1706.03762) / [LoRA: Low-Rank Adaptation](https://arxiv.org/abs/2106.09685)
+
+---
 
 ## ライセンス
 
-MIT ライセンスです。詳細は [LICENSE](LICENSE) を参照してください。
+この教材のコードは MIT ライセンスです。詳しくは [LICENSE](LICENSE) を見てください。教材の中で使うモデルやデータには、それぞれのライセンスがあります（上の表を参照）。
 
 ## 謝辞
 
@@ -115,3 +203,4 @@ MIT ライセンスです。詳細は [LICENSE](LICENSE) を参照してくだ�
 - Databricks Dolly 15k 日本語訳（kunishou 氏）と gozarinne 版（bbz662bbz 氏）
 - MLflow 開発チームとコミュニティ
 - Irodori-TTS（Aratako 氏）
+- SemIf / OpenJev（TheoLeeCJ 氏）と Qwen チーム

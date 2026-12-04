@@ -2,41 +2,68 @@
 # MAGIC %md
 # MAGIC # Exercise 7（おまけ）: LLM × 音声合成 — Irodori-TTS で日本語を話させる
 # MAGIC
-# MAGIC ## 目的
-# MAGIC - テキストから音声を作るモデル（TTS: Text-to-Speech）を GPU で動かす
-# MAGIC - 「声の雰囲気」を文章で指定する（ボイスデザイン）
-# MAGIC - 蒸留で生成ステップを 40 → 4 に減らしたモデルと速さ・音質を比べる
-# MAGIC - LLM に原稿を書かせ、TTS に読ませる（LLM と音声モデルの組み合わせ）
+# MAGIC ## このノートブックでやること
+# MAGIC ここまでは文章を作る LLM を扱ってきました。このおまけでは、文章から声を作る AI を動かします。
+# MAGIC 文章を読み上げる技術を **音声合成**、または **TTS**（Text-to-Speech、テキストを音声にする）と呼びます。
 # MAGIC
-# MAGIC ## 実行環境
-# MAGIC - **サーバーレス GPU（AI Runtime）**、アクセラレータ **A10**、ベース環境 **AI v6**
-# MAGIC - Free Edition では、LinkedIn で本人確認したアカウントだけが GPU を使えます。本人確認していない人は、講師のデモを見るか、あとで各自実行してください
-# MAGIC - 初回はライブラリのインストールとモデルのダウンロードで数分かかります
+# MAGIC 1. 日本語の文章を読み上げさせる
+# MAGIC 2. 乱数を変えて、いろいろな声を聞き比べる
+# MAGIC 3. 「落ち着いた男性の声で」のように、声の雰囲気を文章で指定する（**ボイスデザイン**）
+# MAGIC 4. 生成の回数を 40回から 4回に減らした「蒸留モデル」と、速さと音を比べる
+# MAGIC 5. LLM に原稿を書かせ、その原稿を TTS に読ませる（2つの AI をつなぐ）
 # MAGIC
-# MAGIC ## Irodori-TTS について
-# MAGIC [Irodori-TTS](https://github.com/Aratako/Irodori-TTS) は日本語専用のオープンな TTS モデルです。ここでは MIT ライセンスの小さい版を使います。
+# MAGIC ## 前提知識
+# MAGIC - **パラメータ数**: モデルの中の数値（重み）の個数。B は billion（10億）の略で、0.8B は約8億個です
+# MAGIC - **拡散モデル（ノイズから作るモデル）**: 画像や音声を作る AI でよく使われる方式。最初はでたらめな雑音（ノイズ）から始めて、「少しだけ本物に近づける」処理を何十回も繰り返して完成させます。Irodori-TTS が使う **Rectified Flow** はこの仲間で、ノイズから完成形までをなるべくまっすぐな道筋で進むように学習したものです
+# MAGIC - **蒸留**: 大きい（または遅い）モデルを先生役にして、その出力をまねるように軽いモデルを学習させること。講義で扱った DeepSeek R1 の蒸留モデルと同じ考え方です
+# MAGIC - **シード**: 乱数の出発点になる数。同じシードなら同じ乱数が出るので、同じ結果を再現できます
 # MAGIC
-# MAGIC | モデル | パラメータ数 | 生成ステップ | 特徴 |
+# MAGIC ## 使うモデル: Irodori-TTS
+# MAGIC [Irodori-TTS](https://github.com/Aratako/Irodori-TTS) は、日本語専用のオープンな TTS モデルです（開発者は Aratako さん）。ここでは MIT ライセンス（研究・商用を問わず使えるライセンス）の小さい版を使います。
+# MAGIC
+# MAGIC | モデル | パラメータ数 | 生成の回数 | 特徴 |
 # MAGIC |---|---|---|---|
-# MAGIC | [`Aratako/Irodori-TTS-v4.1-Small`](https://huggingface.co/Aratako/Irodori-TTS-v4.1-Small) | 約 0.8B | 40 | 基本のモデル。漢字の読みが正確 |
-# MAGIC | [`Aratako/Irodori-TTS-v4.1-Small-MF`](https://huggingface.co/Aratako/Irodori-TTS-v4.1-Small-MF) | 約 0.8B | 4 | 上のモデルを先生役にして蒸留した版（MeanFlow） |
+# MAGIC | [`Aratako/Irodori-TTS-v4.1-Small`](https://huggingface.co/Aratako/Irodori-TTS-v4.1-Small) | 約 0.8B | 40回 | 基本のモデル。漢字の読みが正確 |
+# MAGIC | [`Aratako/Irodori-TTS-v4.1-Small-MF`](https://huggingface.co/Aratako/Irodori-TTS-v4.1-Small-MF) | 約 0.8B | 4回 | 上のモデルを先生役にして蒸留した版（MeanFlow という方法） |
 # MAGIC
 # MAGIC ### LLM との関係
-# MAGIC - 中心にあるのは **DiT（Diffusion Transformer）** です。LLM と同じ Transformer ブロックを積み重ねた構造で、入力した文章（テキストエンコーダーの出力）を Attention で参照しながら音声を作ります
-# MAGIC - ただし LLM のように「次のトークンを1つずつ予測する」のではありません。ノイズから始めて、少しずつ音声に近づける処理（Rectified Flow）を数十回繰り返して、発話全体を一度に作ります
-# MAGIC - 作るのは波形そのものではなく、音声を圧縮した数値の列（潜在表現）です。最後に音声コーデック（DACVAE）が 48 kHz の波形に戻します
+# MAGIC - 中心にあるのは **DiT（Diffusion Transformer）** です。LLM と同じ Transformer のブロックを積み重ねた構造で、読み上げる文章を Attention で参照しながら音声を作ります
+# MAGIC - ただし LLM のように「次のトークンを1つずつ予測する」のではありません。ノイズから始めて少しずつ音声に近づける処理を数十回繰り返し、発話全体をまとめて作ります
+# MAGIC - 作るのは音の波形そのものではなく、音声をぎゅっと圧縮した数値の列（**潜在表現**）です。最後に、音声を圧縮したり元に戻したりする部品（**音声コーデック**、ここでは DACVAE）が、聞ける音（48 kHz の波形）に戻します
 # MAGIC
 # MAGIC ### 使うときの注意
 # MAGIC - 実在の人物の声をまねて、本人になりすますような使い方はしないでください
-# MAGIC - Irodori-TTS は、生成した音声に聞こえない電子透かし（SilentCipher）を埋め込みます。AI が作った音声だと後から判別できるようにするための仕組みです
+# MAGIC - Irodori-TTS は、生成した音声に、人の耳には聞こえない電子透かし（SilentCipher）を埋め込みます。AI が作った音声だと、あとから判別できるようにするための仕組みです
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## セットアップ: 必要なライブラリのインストール
+# MAGIC ## ⚠️ このノートブックの進め方（GPU が必要です）
 # MAGIC
-# MAGIC AI v6 に入っている PyTorch（2.11、CUDA 13.0）をそのまま使い、音声処理に必要なライブラリを追加します。
-# MAGIC `torchaudio` は PyTorch とバージョンを揃える必要があるので、PyTorch 公式の CUDA 13.0 用のパッケージから入れます。
+# MAGIC ### コンピュートの選び方
+# MAGIC 画面右上の「接続」から、次のように選んでください。
+# MAGIC
+# MAGIC 1. **接続先**: サーバーレス GPU（AI Runtime）
+# MAGIC 2. **アクセラレータ**（使う GPU の種類）: **A10**
+# MAGIC 3. **ベース環境**: 右側の「環境」パネルで **AI v6**
+# MAGIC
+# MAGIC Free Edition で GPU を使えるのは、LinkedIn で本人確認を済ませたアカウントだけです。
+# MAGIC 本人確認をしていない人は、講義中は講師のデモを見てください。本人確認をすれば、あとで各自実行できます。
+# MAGIC
+# MAGIC ### 時間の目安
+# MAGIC - 上から順にすべて実行して約4分です
+# MAGIC - 最初の実行では、ライブラリのインストールとモデルのダウンロードに数分かかります
+# MAGIC
+# MAGIC ### うまく動かないとき
+# MAGIC - 「GPU（AI Runtime）に接続してください」と出て止まる → 接続先が GPU になっていません。上の 1〜3 を見直してください
+# MAGIC - `ModuleNotFoundError` が出る → インストールのセルを実行し忘れています。上から順に実行し直してください
+# MAGIC - 音声のプレーヤーが表示されても音が出ない → パソコンの音量と、ブラウザのタブがミュートになっていないかを確認してください
+# MAGIC
+# MAGIC ## 準備: ライブラリのインストール
+# MAGIC
+# MAGIC AI v6 に最初から入っている PyTorch（深層学習のライブラリ。バージョン 2.11、CUDA 13.0 用）はそのまま使い、音声を扱うためのライブラリを追加します。
+# MAGIC `torchaudio`（PyTorch で音声を扱う部品）は、PyTorch とバージョンをそろえないと動かないので、PyTorch の公式サイトにある CUDA 13.0 用のものを入れます。
+# MAGIC インストールは数分かかります。終わると Python が自動で再起動します。
 
 # COMMAND ----------
 
@@ -50,14 +77,18 @@
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC `descript-audiotools` は古い `protobuf` を要求しますが、そのまま入れるとノートブックの動作に必要な新しい `protobuf` と衝突します。
-# MAGIC そこで `--no-deps`（依存ライブラリを入れない）で入れ、必要なものは別の行で入れています。
+# MAGIC 補足: インストールのセルが4行に分かれているのは、ライブラリどうしの相性の問題を避けるためです。
+# MAGIC ライブラリは、動くのに必要な別のライブラリ（**依存ライブラリ**）も一緒に入れようとします。
+# MAGIC `descript-audiotools` は古い `protobuf` を必要としますが、ノートブック自体は新しい `protobuf` がないと動きません。
+# MAGIC そこで `--no-deps`（依存ライブラリを自動では入れない）を付けて入れ、必要なものは別の行で入れています。
+# MAGIC
+# MAGIC 次のセルでは、PyTorch などのバージョンと GPU の名前を表示します。**見るところ**: `GPU: NVIDIA A10G` と表示されること。
 
 # COMMAND ----------
 
 # DBTITLE 1,環境の確認
 import os
-os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "0"  # サーバーレス GPU では 1 が設定されているが hf_transfer が入っていないため無効にする
+os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "0"  # 高速ダウンロード機能の設定が最初から有効になっているが、必要な部品が入っていないため無効にする
 
 import torch, torchaudio, transformers
 print(f"torch {torch.__version__} / torchaudio {torchaudio.__version__} / transformers {transformers.__version__}")
@@ -67,9 +98,13 @@ assert torch.cuda.is_available(), "GPU（AI Runtime）に接続してくださ�
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 1: Irodori-TTS のコードを取得してモデルを読み込む
+# MAGIC ## Step 1: Irodori-TTS のプログラムを取得し、読み上げ用の関数を用意する
 # MAGIC
-# MAGIC 推論用のコードは GitHub から取得します。動作を確認したコミットに固定しているので、上流が更新されても同じ結果になります。
+# MAGIC **やること**
+# MAGIC 1. Irodori-TTS を動かすためのプログラムを GitHub（プログラムを公開・共有するサイト）からダウンロードします。2026年11月18日の版（コミット）に固定しているので、作者が更新しても同じように動きます
+# MAGIC 2. `say()` という関数を用意します。文章を渡すと音声を作り、その場で再生できるプレーヤーを表示します。モデル本体（重み）は、最初に使うときに Hugging Face から自動でダウンロードされます
+# MAGIC
+# MAGIC **見るところ**: 「✅ 準備ができました」と表示されること。
 
 # COMMAND ----------
 
@@ -133,7 +168,11 @@ print("✅ 準備ができました")
 # MAGIC %md
 # MAGIC ## Step 2: まずは読み上げてみる
 # MAGIC
-# MAGIC 1回目はモデルのダウンロードと読み込みに時間がかかります。セルの下に表示されるプレーヤーで再生してください。
+# MAGIC **やること**: 1つの文章を読み上げさせます。
+# MAGIC 1回目は、モデルのダウンロードと GPU への読み込みに時間がかかります。
+# MAGIC
+# MAGIC **見るところ**: セルの下に表示されるプレーヤーの ▶ を押して聞いてください。
+# MAGIC 「音声 ◯秒 を ◯秒 で生成」は、何秒ぶんの音声を、何秒かけて作ったかという意味です。
 
 # COMMAND ----------
 
@@ -145,8 +184,13 @@ _ = say("こんにちは。今日は大規模言語モデルの仕組みと、�
 # MAGIC %md
 # MAGIC ## Step 3: シードを変えると声が変わる
 # MAGIC
-# MAGIC 参照する音声を渡さない場合、どんな声になるかは乱数（シード）で決まります。
-# MAGIC LLM の Temperature と同じように、同じ文章でも乱数によって出力が変わることを確かめます。
+# MAGIC **やること**: 同じ文章を、シード（乱数の出発点）を 1、2、3 と変えて読み上げさせます。
+# MAGIC
+# MAGIC **仕組み**: このモデルはノイズから音声を作るので、最初のノイズ（乱数）が違うと、声も違ってきます。
+# MAGIC お手本の声（参照音声）を渡していないので、どんな声になるかはシードで決まります。
+# MAGIC Exercise 1 で、LLM の答えが Temperature（ばらつき）によって変わったのと似ています。
+# MAGIC
+# MAGIC **見るところ**: 3つの声を聞き比べてください。気に入った声があれば、そのシードを使えば同じ声を何度でも出せます。
 
 # COMMAND ----------
 
@@ -160,7 +204,11 @@ for seed in [1, 2, 3]:
 # MAGIC %md
 # MAGIC ## Step 4: 声の雰囲気を文章で指定する（ボイスデザイン）
 # MAGIC
-# MAGIC `caption` に声の特徴を書くと、それに近い声で読み上げます。LLM のシステムプロンプトで口調を指定したのと似た使い方です。
+# MAGIC **やること**: `caption`（説明文）に声の特徴を書いて、同じ文章を3通りの声で読み上げさせます。
+# MAGIC Exercise 1 で、LLM のシステムプロンプトに「関西弁で」と書いて口調を変えたのと似た使い方です。
+# MAGIC
+# MAGIC **見るところ**: 説明文に書いた雰囲気（低い声・明るい声・アナウンサー風）に近い声になっているか。
+# MAGIC 説明文を自分で書き換えて試してみてください。
 
 # COMMAND ----------
 
@@ -177,11 +225,17 @@ for caption in captions:
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 5: 蒸留モデルで速くする（40ステップ → 4ステップ）
+# MAGIC ## Step 5: 蒸留モデルで速くする（40回 → 4回）
 # MAGIC
-# MAGIC 通常のモデルは、ノイズを少しずつ音声に近づける処理を **40回** 繰り返します。
-# MAGIC `v4.1-Small-MF` は、通常のモデルを先生役にして「40回分の変化を少ない回数でまとめて進める」ように学習した **蒸留モデル** で、**4回** で済みます。
-# MAGIC 講義で扱った DeepSeek R1 の蒸留モデルと同じく、大きな（または遅い）モデルの振る舞いを、軽いモデルに移す考え方です。
+# MAGIC **やること**: 同じ文章を、通常のモデルと蒸留モデルで読み上げさせ、生成にかかった時間と音を比べます。
+# MAGIC
+# MAGIC **仕組み**: 通常のモデルは、ノイズを少しずつ音声に近づける処理を **40回** 繰り返します。
+# MAGIC `v4.1-Small-MF` は、通常のモデルを先生役にして、「40回ぶんの変化を、少ない回数でまとめて進める」ように学習した **蒸留モデル** で、**4回** で済みます。
+# MAGIC 講義で扱った DeepSeek R1 の蒸留モデルと同じく、大きな（または遅い）モデルのふるまいを、軽いモデルに移す考え方です。
+# MAGIC
+# MAGIC 公平に比べるため、測る前に1回ずつ動かしておきます（GPU は最初の1回だけ準備の時間がかかるため）。
+# MAGIC
+# MAGIC **見るところ**: 「音声 ◯秒 を ◯秒 で生成」の、生成にかかった秒数を比べてください。
 
 # COMMAND ----------
 
@@ -203,19 +257,25 @@ for label, repo_id in models.items():
 # MAGIC %md
 # MAGIC ### 💡 観察ポイント
 # MAGIC - A10 で試したところ、6.5秒の音声の生成が 1.14秒 → 0.28秒 と約4倍速くなりました
-# MAGIC - ステップ数は10分の1なのに10倍にならないのは、文章の読み込みや、潜在表現を波形に戻す処理（コーデック）など、ステップ数に関係しない処理があるためです
-# MAGIC - 音質や読みの正確さがどの程度変わるか、聞き比べてみてください
-# MAGIC - 「実時間比」が 1 より小さければ、音声の長さより短い時間で作れている（リアルタイムより速い）という意味です
+# MAGIC - 回数は10分の1なのに10倍速くならないのは、文章の読み込みや、潜在表現を音に戻す処理（コーデック）など、回数に関係なくかかる処理があるためです
+# MAGIC - 音の自然さや、漢字の読みの正確さがどれくらい変わるか、聞き比べてみてください
+# MAGIC - 「実時間比」は、音声1秒を作るのに何秒かかったかです。1 より小さければ、話す速さより速く作れている（リアルタイムより速い）という意味です
 
 # COMMAND ----------
 
 # MAGIC %md
 # MAGIC ## Step 6: LLM に原稿を書かせて、TTS に読ませる
 # MAGIC
-# MAGIC Exercise 1 で使った Foundation Model API で原稿を作り、その原稿を Irodori-TTS で読み上げます。
-# MAGIC 文章を作るモデルと、声を作るモデルを組み合わせると、ナレーションや音声案内を自動で作れます。
+# MAGIC **やること**
+# MAGIC 1. Exercise 1 で使った Foundation Model API の LLM（`databricks-gpt-oss-120b`）に、30秒ほどのナレーション原稿を書かせます
+# MAGIC 2. その原稿を、Irodori-TTS で読み上げます
 # MAGIC
-# MAGIC Irodori-TTS は1回に約30秒まで話せるので、原稿は文ごとに分けて読み上げ、最後につなげます。
+# MAGIC 文章を作る AI と、声を作る AI をつなげると、ナレーションや音声案内を自動で作れます。
+# MAGIC 講義の冒頭で見た CM も、このように役割の違う AI を順番につないで作っています。
+# MAGIC
+# MAGIC Irodori-TTS は1回に約30秒までしか話せないので、原稿を「。」「！」「？」で文ごとに分けて読み上げ、最後に1つにつなげます。
+# MAGIC
+# MAGIC **見るところ**: LLM が書いた原稿（1つ目のセル）と、それを読み上げたナレーション（2つ目のセル）。`topic` を好きなテーマに変えて試してみてください。
 
 # COMMAND ----------
 
@@ -262,17 +322,17 @@ display(Audio(data=buf.getvalue()))
 
 # MAGIC %md
 # MAGIC ### 💡 観察ポイント
-# MAGIC - 文ごとに生成しても、同じ `caption` と `seed` を使うと声がそろいやすくなります
-# MAGIC - LLM の原稿に英字や記号が混ざると、読み方を間違えやすくなります。システムプロンプトで「読み上げる文章だけ」と指定しているのはそのためです
-# MAGIC - 実務では、生成した音声ファイルを Unity Catalog のボリュームに保存したり、Model Serving のエンドポイントにして、アプリから呼び出したりします
+# MAGIC - 文ごとに別々に作っても、同じ `caption` と `seed` を使うと、声がそろいやすくなります
+# MAGIC - LLM の原稿に英字や記号が混ざると、TTS が読み方を間違えやすくなります。システムプロンプトで「英字や記号は使わず、読み上げる文章だけ」と頼んでいるのはそのためです。2つの AI をつなぐときは、受け取る側が扱いやすい形で渡すことが大切です
+# MAGIC - 実際のサービスでは、作った音声ファイルを Unity Catalog のボリューム（ファイルの置き場）に保存したり、TTS を Model Serving で API として公開してアプリから呼び出したりします
 
 # COMMAND ----------
 
 # MAGIC %md
 # MAGIC ## 🎯 Exercise 7 のまとめ
 # MAGIC
-# MAGIC 1. **TTS も Transformer でできている**
-# MAGIC    - Irodori-TTS は DiT（Diffusion Transformer）で、文章を Attention で参照しながら音声の潜在表現を作る
+# MAGIC 1. **音声合成（TTS）も Transformer でできている**
+# MAGIC    - Irodori-TTS は DiT（Diffusion Transformer）で、文章を Attention で参照しながら、音声の潜在表現を作る
 # MAGIC    - LLM とは違い、次のトークンを1つずつではなく、ノイズから発話全体を少しずつ作り上げる
 # MAGIC
 # MAGIC 2. **乱数と指示で出力を変えられる**
@@ -284,7 +344,7 @@ display(Audio(data=buf.getvalue()))
 # MAGIC 4. **モデルを組み合わせる**
 # MAGIC    - LLM が原稿を書き、TTS が読み上げる。それぞれ得意なモデルをつなぐと、できることが広がる
 # MAGIC
-# MAGIC ## 📝 発展課題（オプション）
-# MAGIC - `topic` を変えて、自分の研究テーマの紹介ナレーションを作る
-# MAGIC - `num_steps` を 10、20 と変えて、通常モデルの音質と生成時間の関係を調べる
-# MAGIC - Databricks 上で Irodori-TTS をサービングして、アプリから呼び出す: [model-irodori-tts-on-databricks](https://github.com/hiouchiy/model-irodori-tts-on-databricks)
+# MAGIC ## 📝 やってみたい人へ（発展）
+# MAGIC - `topic` を変えて、自分の研究テーマやサークルの紹介ナレーションを作る
+# MAGIC - `say()` に `num_steps=10` や `num_steps=20` を渡して、通常モデルの生成の回数を減らし、音の自然さと生成時間の関係を調べる
+# MAGIC - Irodori-TTS を Databricks の Model Serving で API として公開し、アプリから呼び出す例: [model-irodori-tts-on-databricks](https://github.com/hiouchiy/model-irodori-tts-on-databricks)

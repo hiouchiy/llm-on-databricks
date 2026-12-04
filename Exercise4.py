@@ -1,39 +1,77 @@
 # Databricks notebook source
 # MAGIC %md
-# MAGIC # Exercise 4: HuggingFaceモデルのローカル実行（Gemma 3 270M）
+# MAGIC # Exercise 4: オープンモデルを自分の GPU で動かす（Gemma 3 270M）
 # MAGIC
-# MAGIC ## 目的
-# MAGIC - HuggingFace Hubから直接モデルをダウンロードして使用する方法を学ぶ
-# MAGIC - `apply_chat_template`を使った正しいチャット形式の実装
-# MAGIC - Foundation Model API以外の選択肢（オープンソースモデルのローカル実行）を理解する
-# MAGIC - 軽量モデル（270M）の実用性を評価する
+# MAGIC ## このノートブックでやること
+# MAGIC Exercise 1〜3 では、Databricks が用意している LLM に、インターネット越しに質問を送って答えをもらいました（Foundation Model API）。
+# MAGIC モデル本体は Databricks 側にあり、私たちは使うだけでした。
 # MAGIC
-# MAGIC ## Gemma 3 270Mについて
-# MAGIC - **パラメータ数**: 270M（2.7億）
-# MAGIC - **特徴**: Gemma 3ファミリーの最小モデル、モバイル・エッジデバイス向け
-# MAGIC - **用途**: 質問応答、要約、分類、軽量推論タスク
-# MAGIC - **メモリ**: BF16で約540MB
+# MAGIC このノートブックでは、公開されているモデルのファイルを自分の環境にダウンロードし、自分の GPU の上で動かします。
+# MAGIC 「LLM は、ダウンロードして動かせる1つのプログラム（とデータ）なんだ」という感覚をつかむのが目的です。
+# MAGIC
+# MAGIC 1. モデルをダウンロードして GPU に読み込む
+# MAGIC 2. 質問して答えを出させる（2通りの書き方）
+# MAGIC 3. 会話の続きを話させる
+# MAGIC 4. 質問応答・要約・感情の分類をさせてみる
+# MAGIC 5. 速さとメモリの使用量を測る
+# MAGIC 6. 複数の質問をまとめて処理する
+# MAGIC
+# MAGIC ## 前提知識
+# MAGIC - **モデル**: LLM の本体のこと。中身は大量の数値（**重み**、または**パラメータ**）の集まりで、この数値で「次にどの言葉が来やすいか」を計算します
+# MAGIC - **パラメータ数**: 重みの個数。多いほど賢くなりやすい一方、動かすのに大きなメモリと計算が必要になります。今日使う Gemma 3 270M は 2.7億個で、LLM の中ではとても小さい部類です（大きなモデルは数千億個あります）
+# MAGIC - **Hugging Face**: 世界中の研究者や企業がモデルを公開している Web サイト。GitHub のモデル版のような場所です
+# MAGIC - **GPU**: 画像処理用に作られた計算装置。同じ種類の計算を大量に同時に行うのが得意なので、LLM の計算にも使われます
+# MAGIC - **トークン**: LLM が文章を扱うときの単位。単語や文字の一部くらいの大きさです
+# MAGIC
+# MAGIC ## 使うモデル: Gemma 3 270M
+# MAGIC - Google が公開している Gemma 3 シリーズでいちばん小さいモデルです（ここでは同じ中身を `unsloth/gemma-3-270m-it` から取得します。ライセンスへの同意画面がなく、すぐにダウンロードできるためです）
+# MAGIC - パラメータ数は 2.7億。BF16（数値を 16 ビットで表す形式）で約 540MB と、スマートフォンでも動く大きさです
+# MAGIC - 名前の `it` は「指示に従うように追加で学習した版（instruction-tuned）」という意味で、チャットで使えます
+# MAGIC - 小さいので、答えの正確さは Exercise 1〜3 で使った大きなモデルにはかないません。ここでは「小さなモデルでどこまでできるか」を見ます
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## ⚠️ 実行環境（GPU）
+# MAGIC ## ⚠️ このノートブックの進め方（GPU が必要です）
 # MAGIC
-# MAGIC このノートブックは GPU で実行します。右上の接続先から次のように選んでください。
+# MAGIC ### コンピュートの選び方
+# MAGIC このノートブックは GPU で動かします。画面右上の「接続」から、次のように選んでください。
 # MAGIC
-# MAGIC 1. **接続先**: サーバーレス GPU（AI Runtime）
-# MAGIC 2. **アクセラレータ**: A10
-# MAGIC 3. **ベース環境**: AI v6（右側の「環境」パネルで選択）
+# MAGIC 1. **接続先**: サーバーレス GPU（Databricks では「AI Runtime」と呼びます）
+# MAGIC 2. **アクセラレータ**（使う GPU の種類）: **A10**
+# MAGIC 3. **ベース環境**: 右側の「環境」パネルで **AI v6** を選ぶ。PyTorch など、AI でよく使うライブラリが最初から入っている環境です
 # MAGIC
 # MAGIC Free Edition で GPU を使えるのは、LinkedIn で本人確認を済ませたアカウントだけです。
-# MAGIC 本人確認をしていない場合は講師のデモを見てください。本人確認をした後で各自実行してもかまいません。
+# MAGIC 本人確認をしていない人は、講義中は講師の画面（デモ）を見てください。本人確認をすれば、あとで各自実行できます。
 # MAGIC
-# MAGIC 動作確認済みの環境（2026年12月）: AI v6（Python 3.12 / CUDA 13.0）+ A10
+# MAGIC ### 時間の目安
+# MAGIC - 上から順にすべて実行して約4分です
+# MAGIC - 最初の実行では、GPU の準備とモデルのダウンロードに1〜2分かかります。止まっているように見えても、しばらく待ってください
+# MAGIC
+# MAGIC ### うまく動かないとき
+# MAGIC - 「GPUが利用できません」と表示される → 接続先が CPU のサーバーレスになっています。上の 1〜3 を見直してください
+# MAGIC - `ModuleNotFoundError` が出る → 最初のインストールのセルを実行し忘れています。上から順に実行し直してください
+# MAGIC - 途中でエラーになった → 一度「実行」メニューから「すべてのセルの出力をクリア」し、上から順に実行し直すと直ることがあります
+# MAGIC
+# MAGIC 動作を確認した環境（2026年12月）: AI v6（Python 3.12 / CUDA 13.0）＋ A10
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## 環境確認とセットアップ
+# MAGIC ## 準備: ライブラリのインストールと GPU の確認
+# MAGIC
+# MAGIC **ライブラリ**とは、よく使う処理をまとめた部品のようなプログラムです。ここでは次のものを最新版にします。
+# MAGIC - `transformers`: Hugging Face が作っている、LLM を読み込んで動かすためのライブラリ
+# MAGIC - `accelerate`: モデルを GPU に効率よく載せるためのライブラリ
+# MAGIC - `sentencepiece`: 文章をトークンに分けるときに使うライブラリ
+# MAGIC - `huggingface_hub`: Hugging Face からファイルをダウンロードするためのライブラリ
+# MAGIC
+# MAGIC `%pip install` はライブラリを入れる命令です。入れたあとは `restartPython()` で Python を再起動し、新しいライブラリを読み込み直します。
+# MAGIC 再起動すると、それまでに作った変数は消えます。このため、インストールのセルはいつも最初に実行します。
+# MAGIC
+# MAGIC 次の2つのセルでは、GPU が使えるか、ライブラリのどのバージョンが入ったかを表示します。
+# MAGIC **見るところ**: 「✅ GPU利用可能」と、GPU の名前（`NVIDIA A10G`）が表示されていれば大丈夫です。
+# MAGIC （CUDA は、NVIDIA の GPU をプログラムから使うための仕組みです）
 
 # COMMAND ----------
 
@@ -74,7 +112,17 @@ print(f"CUDA available: {torch.cuda.is_available()}")
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 1: モデルとトークナイザーのロード
+# MAGIC ## Step 1: モデルとトークナイザーを読み込む
+# MAGIC
+# MAGIC **やること**: Hugging Face からモデルをダウンロードし、GPU のメモリに載せます。
+# MAGIC
+# MAGIC 使うものは2つです。
+# MAGIC - **トークナイザー**: 文章をトークンに分け、それぞれを番号（ID）に置き換える係。LLM は文字ではなく、この番号の並びを受け取ります。答えの番号の並びを文章に戻すのもトークナイザーの仕事です
+# MAGIC - **モデル**: 番号の並びを受け取り、次に来るトークンを予測する本体
+# MAGIC
+# MAGIC `dtype=torch.bfloat16` は、重みを BF16（16 ビットの小数）で扱うという指定です。普通の 32 ビットより精度は少し下がりますが、メモリが半分で済み、計算も速くなります。
+# MAGIC
+# MAGIC **見るところ**: 「パラメータ数」が約 2.7億、「GPUメモリ使用量」が 1GB 未満であることを確認してください。A10 の GPU メモリは 24GB あるので、このモデルなら余裕があります。
 
 # COMMAND ----------
 
@@ -88,7 +136,7 @@ hf_logging.set_verbosity_error()
 
 import os
 
-model_id = "unsloth/gemma-3-270m-it" #元ネタは"google/gemma-3-270m-it"
+model_id = "unsloth/gemma-3-270m-it"  # Google の "google/gemma-3-270m-it" と同じ中身。ライセンス同意なしで取得できる
 
 print(f"【モデルのダウンロード中】")
 print(f"Model ID: {model_id}")
@@ -118,10 +166,20 @@ if torch.cuda.is_available():
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 2: apply_chat_templateを使った正しい使い方
+# MAGIC ## Step 2: 質問して答えを出させる（チャットテンプレート）
 # MAGIC
-# MAGIC Gemma 3はチャット用のテンプレートを内蔵しており、
-# MAGIC `apply_chat_template`を使うことで適切なフォーマットが自動適用されます。
+# MAGIC **やること**: Exercise 1 と同じ「メッセージのリスト」（`role` と `content` の組）で質問し、答えを生成させます。
+# MAGIC
+# MAGIC **なぜテンプレートが必要か**: LLM の中身は「文章の続きを予測する」仕組みなので、どこからが人の発言で、どこからが自分の答えなのかを、決まった目印で区切って教える必要があります。
+# MAGIC この目印の付け方（**チャットテンプレート**）はモデルごとに違います。`apply_chat_template` を使うと、モデルに合った目印を自動で付けてくれます。
+# MAGIC Exercise 1 の Foundation Model API では、この作業を Databricks 側がやってくれていました。
+# MAGIC
+# MAGIC 下のセルの `chat_with_model` 関数は、次の順に処理します。
+# MAGIC 1. メッセージにテンプレートを当てはめ、トークンの番号の並びにする
+# MAGIC 2. `model.generate()` で、続きのトークンを1つずつ生成する
+# MAGIC 3. 生成された部分だけを取り出し、文章に戻す
+# MAGIC
+# MAGIC **見るところ**: 答えが返ってくること。小さいモデルなので、内容が間違っていることもあります（北海道と答えられるかを見てみてください）。
 
 # COMMAND ----------
 
@@ -178,17 +236,23 @@ print(response)
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ### 💡 apply_chat_templateのポイント
+# MAGIC ### 💡 コードのポイント
 # MAGIC
-# MAGIC - `add_generation_prompt=True`: モデルの応答を促すプロンプトを自動追加
-# MAGIC - `tokenize=True, return_tensors="pt"`: 直接PyTorchテンソルで返す
-# MAGIC - `return_dict=True`: 辞書形式で返す（`model.generate()`に直接渡せる）
-# MAGIC - 出力から入力部分を除外: `outputs[0][inputs["input_ids"].shape[-1]:]`
+# MAGIC - `add_generation_prompt=True`: 最後に「ここからアシスタントの答え」という目印を付ける。これがないと、モデルは質問の続きを書いてしまうことがある
+# MAGIC - `return_tensors="pt"`: 結果を PyTorch（深層学習のライブラリ）で扱える形（テンソル＝数値の配列）で受け取る
+# MAGIC - `return_dict=True`: 結果を辞書の形で受け取り、`model.generate()` にそのまま渡せるようにする
+# MAGIC - `outputs[0][inputs["input_ids"].shape[-1]:]`: モデルの出力には入力した質問も含まれるので、質問の長さより後ろ（＝新しく生成した部分）だけを取り出している
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 3: Pipelineを使ったシンプルな方法
+# MAGIC ## Step 3: もっと短く書く（pipeline）
+# MAGIC
+# MAGIC **やること**: Step 2 と同じことを、`pipeline` という便利な道具を使って数行で書きます。
+# MAGIC `pipeline` は、テンプレートの適用・生成・文章への変換をまとめてやってくれます。
+# MAGIC 手軽に試すときは `pipeline`、細かく制御したいときは Step 2 の書き方、と使い分けます。
+# MAGIC
+# MAGIC **見るところ**: Step 2 と同じように答えが返ってくること。
 
 # COMMAND ----------
 
@@ -223,9 +287,13 @@ print(result[0]["generated_text"][-1]["content"])
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 4: マルチターン会話
+# MAGIC ## Step 4: 会話の続きを話させる（マルチターン会話）
 # MAGIC
-# MAGIC 会話履歴を保持した対話を実装します。
+# MAGIC **やること**: 3回続けて質問します。2回目の「それでは、欠点は何ですか？」の「それ」が何を指すかは、1回目の会話を見ないと分かりません。
+# MAGIC
+# MAGIC **仕組み**: LLM 自体は、前の会話を覚えていません。毎回、それまでの会話をすべてメッセージのリストに入れて渡すことで、続きの会話ができるようにしています（Exercise 1 の Step 4 と同じ考え方です）。
+# MAGIC
+# MAGIC **見るところ**: ターン2・ターン3 の答えが、前の話題（決定木）を踏まえているか。
 
 # COMMAND ----------
 
@@ -285,16 +353,22 @@ print("\n" + "=" * 60)
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ### 🔍 文脈の保持を確認
+# MAGIC ### 🔍 確かめること
 # MAGIC
-# MAGIC - ターン2の「それ」が「決定木」を指していることを理解
-# MAGIC - ターン3の「その欠点」が前の応答を参照
-# MAGIC - これがapply_chat_templateによる正しい会話管理
+# MAGIC - ターン2 の「それ」を「決定木」のこととして答えているか
+# MAGIC - ターン3 の「その欠点」が、ターン2 の答えを指しているか
+# MAGIC - 会話が続いて見えるのは、毎回これまでの会話をすべて渡しているから。会話が長くなるほど入力のトークンが増え、処理が重くなります
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 5: 様々なタスクでの評価
+# MAGIC ## Step 5: いろいろな仕事をさせてみる
+# MAGIC
+# MAGIC **やること**: 同じモデルに、質問応答・要約・感情の分類・システムプロンプト（役割の指示）の4種類の仕事をさせます。
+# MAGIC
+# MAGIC **見るところ**: どの仕事は小さなモデルでもこなせて、どの仕事は苦手か。
+# MAGIC 感情の分類のように答えが短い仕事は比較的うまくいき、正確な知識が必要な質問では間違いやすい傾向があります。
+# MAGIC `temperature`（答えのばらつき具合）は、正確さが大事な仕事では小さく、自由に書かせたい仕事では大きくしています。
 
 # COMMAND ----------
 
@@ -409,7 +483,13 @@ print(response_without_system)
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 6: パフォーマンス測定
+# MAGIC ## Step 6: 速さとメモリを測る
+# MAGIC
+# MAGIC **やること**: 同じ質問を5回答えさせて、1回あたりにかかる時間を測ります。また、GPU のメモリをどれくらい使っているかを表示します。
+# MAGIC
+# MAGIC **見るところ**
+# MAGIC - 「推定スループット」: 1秒あたりに作れるトークンの数（最大 50 トークンで計算した目安）。大きいほど速い
+# MAGIC - 「メモリ利用率」: GPU のメモリのうち、どれくらいを使っているか。小さなモデルなのでわずかしか使いません。モデルが大きくなると、ここが足りなくなって動かせなくなります
 
 # COMMAND ----------
 
@@ -469,7 +549,15 @@ else:
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 7: バッチ推論
+# MAGIC ## Step 7: 複数の質問をまとめて処理する（バッチ推論）
+# MAGIC
+# MAGIC **やること**: 3つの質問を1回の処理でまとめて答えさせます。これを**バッチ推論**と呼びます。
+# MAGIC GPU は同じ計算を同時にたくさん行うのが得意なので、1つずつ処理するより全体の時間が短くなります。
+# MAGIC
+# MAGIC **注意点（パディング）**: まとめて処理するには、長さの違う質問をそろえる必要があります。短い質問の空いたところを埋める詰め物を**パディング**と呼びます。
+# MAGIC LLM は最後のトークンの続きを生成するので、パディングは質問の**左側（前）**に入れます。右側に入れると、詰め物の後ろに続きを書こうとして、正しく生成できません。
+# MAGIC
+# MAGIC **見るところ**: 3つの質問それぞれに、ちゃんと答えが返っていること。「1プロンプトあたり」の時間を、Step 6 の1回あたりの時間と比べてみてください。
 
 # COMMAND ----------
 
@@ -553,74 +641,60 @@ print(f"1プロンプトあたり: {batch_time/len(batch_messages):.4f}秒")
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## 🎯 Exercise 4のまとめ
+# MAGIC ## 🎯 Exercise 4 のまとめ
 # MAGIC
-# MAGIC このExerciseで学んだこと：
+# MAGIC 1. **LLM はダウンロードして自分で動かせる**
+# MAGIC    - Hugging Face から重みとトークナイザーを取得し、GPU に載せて動かした
 # MAGIC
-# MAGIC ### 正しいGemma 3の使用方法
-# MAGIC 1. **apply_chat_templateの使用**
-# MAGIC    - モデル固有のチャット形式を自動適用
-# MAGIC    - `add_generation_prompt=True`で応答プロンプトを追加
-# MAGIC    - OpenAI形式のメッセージで統一的に扱える
+# MAGIC 2. **チャットテンプレートで会話の形にする**
+# MAGIC    - `apply_chat_template` が、モデルに合った区切りの目印を付けてくれる
+# MAGIC    - 書き方は2通り: 細かく制御できる `apply_chat_template` ＋ `model.generate()` と、手軽な `pipeline`
 # MAGIC
-# MAGIC 2. **2つのAPI**
-# MAGIC    - 低レベル: `tokenizer.apply_chat_template()` + `model.generate()`
-# MAGIC    - 高レベル: `pipeline("text-generation")`
+# MAGIC 3. **会話の続きは、履歴を毎回渡して実現している**
+# MAGIC    - LLM 自体は前の会話を覚えていない
 # MAGIC
-# MAGIC 3. **マルチターン会話**
-# MAGIC    - 会話履歴をメッセージリストで管理
-# MAGIC    - 文脈を保持した自然な対話
-# MAGIC
-# MAGIC 4. **パフォーマンス管理**
-# MAGIC    - GPU/CPUの自動選択
-# MAGIC    - バッチ推論による効率化
-# MAGIC    - メモリ使用量のモニタリング
+# MAGIC 4. **速さとメモリを意識する**
+# MAGIC    - モデルの大きさで、必要なメモリと速さが決まる
+# MAGIC    - まとめて処理（バッチ推論）すると効率がよい。そのときパディングは左側に入れる
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## 📊 Foundation Model API vs ローカルモデル
+# MAGIC ## 📊 Foundation Model API と、自分でモデルを動かす方法の比べ方
 # MAGIC
-# MAGIC | 項目 | Gemma 3 270M (ローカル) | Foundation Model API |
+# MAGIC | 項目 | 自分で動かす（今回の Gemma 3 270M） | Foundation Model API（Exercise 1〜3） |
 # MAGIC |------|------------------------|----------------------|
-# MAGIC | **実装の簡単さ** | apply_chat_template必要 | OpenAI互換で統一 |
-# MAGIC | **コスト** | GPU時間のみ（固定） | トークン課金（変動） |
-# MAGIC | **レイテンシー** | 低い（ネットワーク不要） | やや高い（API呼び出し） |
-# MAGIC | **モデルサイズ** | 270M（軽量） | 70B〜（高性能） |
-# MAGIC | **カスタマイズ** | ファインチューニング可能 | プロンプトのみ |
-# MAGIC | **メンテナンス** | 自己管理 | マネージド |
+# MAGIC | **始めやすさ** | モデルの準備やテンプレートの扱いが必要 | 名前を指定して呼ぶだけ |
+# MAGIC | **お金のかかり方** | GPU を使った時間に応じて払う | 使ったトークンの量に応じて払う |
+# MAGIC | **応答の速さ（レイテンシー）** | 通信がないぶん速い | 通信の時間がかかる |
+# MAGIC | **モデルの大きさ** | GPU に載る大きさまで（今回は 2.7億） | 数百億〜数千億のモデルも使える |
+# MAGIC | **自分好みに変える** | 追加で学習（ファインチューニング）できる | 基本はプロンプトの工夫だけ |
+# MAGIC | **運用の手間** | 自分で管理する | Databricks が管理する |
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## 💡 使い分けのガイドライン
+# MAGIC ## 💡 どちらを使うか
 # MAGIC
-# MAGIC ### ローカルモデル（Gemma 3など）を使うべき場合
-# MAGIC - リアルタイム推論が必要（レイテンシー < 100ms）
-# MAGIC - 大量の継続的な推論（コスト予測可能性）
-# MAGIC - ファインチューニングが必要
-# MAGIC - エッジデバイスへのデプロイ
-# MAGIC - 完全なデータプライバシーが必要
+# MAGIC ### 自分でモデルを動かすのが向いている場合
+# MAGIC - すぐに答えが欲しい（通信の待ち時間を減らしたい）
+# MAGIC - 大量の処理を休まず続ける（GPU を借りっぱなしにしたほうが安くなることがある）
+# MAGIC - 自分のデータで追加の学習（ファインチューニング）をしたい（次の Exercise 5）
+# MAGIC - スマートフォンや工場の機械など、インターネットにつながらない場所で動かしたい
+# MAGIC - データを外部のサービスに一切送りたくない
 # MAGIC
-# MAGIC ### Foundation Model APIを使うべき場合
-# MAGIC - 最高品質の出力が必要（70B+モデル）
-# MAGIC - プロトタイプの迅速な開発
-# MAGIC - 不定期なバッチ処理
-# MAGIC - インフラ管理を避けたい
-# MAGIC - 統一されたOpenAI互換APIが必要
+# MAGIC ### Foundation Model API が向いている場合
+# MAGIC - できるだけ賢いモデルを使いたい（自分の GPU には載らない大きさのモデル）
+# MAGIC - まず試してみたい、早く作りたい
+# MAGIC - たまにしか使わない
+# MAGIC - GPU やモデルの管理をしたくない
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## 🎓 総括
+# MAGIC ## 🎓 次の Exercise へ
 # MAGIC
-# MAGIC Exercise 4では、**apply_chat_templateを使った正しいチャット形式**で
-# MAGIC オープンソースモデルを扱う方法を学びました。
+# MAGIC Exercise 4 では、公開されているモデルをダウンロードし、自分の GPU で会話させました。
+# MAGIC 小さなモデルでも、短い答えで済む仕事はこなせる一方、知識の正確さには限界があることも分かりました。
 # MAGIC
-# MAGIC これにより：
-# MAGIC - モデル固有のフォーマットを意識せずに会話を実装
-# MAGIC - OpenAI形式のメッセージで統一的に扱える
-# MAGIC - マルチターン会話や文脈保持が容易
-# MAGIC - Foundation Model APIとローカルモデルの使い分けを理解
-# MAGIC
-# MAGIC 次の Exercise 5 では、このモデルを LoRA でファインチューニングし、口調を変えてみます。
+# MAGIC 次の Exercise 5 では、このモデルに追加で学習させて（ファインチューニング）、話し方を「ござる」口調に変えてみます。

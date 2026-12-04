@@ -1,29 +1,45 @@
 # Databricks notebook source
 # MAGIC %md
-# MAGIC # Exercise 3: Function Callingの基礎
+# MAGIC # Exercise 3: Function Calling で、LLM に道具を使わせる
 # MAGIC
-# MAGIC ## 目的
-# MAGIC - LLMが外部ツール/APIを呼び出す仕組みを理解する
-# MAGIC - `tools`パラメータと`tool_choice`の使い方を学ぶ
-# MAGIC - マルチターン会話でのツール実行フローを実装する
-# MAGIC - ツール呼び出しを繰り返す「エージェントループ」を自分で書き、AIエージェントの仕組みをつかむ
+# MAGIC ## このノートブックで学ぶこと
+# MAGIC - LLM に「道具（ツール）」の使い方を教え、必要なときに使わせる仕組み（Function Calling）
+# MAGIC - ツールの説明の書き方と、LLM がツールを選ぶ様子
+# MAGIC - ツールの結果を LLM に返して、最終的な回答を作らせる流れ
+# MAGIC - ツールを何度でも続けて使えるようにする「エージェントループ」の作り方
 # MAGIC
-# MAGIC ## 実行環境
-# MAGIC - サーバーレス（CPU）。右側の「環境」パネルで **環境バージョン 6** を選んでください
-# MAGIC - Databricks Free Edition で実行できます
+# MAGIC ## なぜ Function Calling が必要なのか
+# MAGIC LLM は、学習した内容をもとに文章を作ることはできますが、それだけでは「今日の天気」や「倉庫の在庫数」のように、外のシステムにある最新の情報は分かりません。また、文章を返すだけで、システムを操作することもできません。
 # MAGIC
-# MAGIC ## ビジネス背景
-# MAGIC カスタマーサポートボットやバーチャルアシスタントでは、LLMが以下のような外部システムと連携する必要があります：
-# MAGIC - **天気情報API**: 旅行予約や配送計画の相談
-# MAGIC - **在庫確認システム**: 商品の在庫状況確認
-# MAGIC - **データベース検索**: 注文履歴や顧客情報の取得
+# MAGIC そこで、天気を調べる、在庫を確認する、といった **ツール**（プログラムで作った機能）を用意し、その使い方を LLM に説明しておきます。LLM は質問を読んで「このツールをこの値で使ってほしい」と依頼を返し、プログラムがそのツールを実際に動かします。これが **Function Calling**（関数の呼び出し）です。LLM が外の世界とつながるための基本の仕組みで、AI エージェントもこの仕組みの上に作られています。
 # MAGIC
-# MAGIC Function Callingは、これらの連携を実現する基盤技術です。
+# MAGIC ## はじめに押さえておく言葉
+# MAGIC - **関数**: 決まった処理をひとまとめにして名前を付けたものです。ここでは、天気を調べる `get_current_weather` などの関数を作り、それをツールとして LLM に渡します
+# MAGIC - **引数**: 関数に渡す値です。たとえば天気の関数には、都市名を引数として渡します
+# MAGIC - **JSON**: データを「項目名: 値」の組み合わせで書き表す書式です。ツールの説明や、LLM からの依頼はこの書式でやり取りします
+# MAGIC - **モック**: 本物の代わりに使う、作り物の部品です。このノートブックの天気や在庫の関数は、実際のサービスにはつながず、決まった値を返すモックです
+# MAGIC
+# MAGIC ## ノートブックの進め方
+# MAGIC - コードのセルをクリックして **Shift + Enter** で実行します。**必ず上から順番に実行してください**
+# MAGIC - 実行環境は Exercise 1・2 と同じです。画面右上の「接続」で **サーバーレス** を選び、右側の「環境」パネルで **環境バージョン 6** を選びます。Databricks Free Edition でそのまま実行できます
+# MAGIC - 所要時間は、ライブラリのインストールを含めて 5分ほどです
+# MAGIC - LLM がツールを使うかどうか、どの順に使うかは、実行するたびに少し変わることがあります。説明と違う動きをしたら、その違いも観察してみてください
+# MAGIC
+# MAGIC ## ビジネスでの使われ方
+# MAGIC 問い合わせに答えるチャットボットやアシスタントは、LLM と次のような外のシステムをつないで作られています。
+# MAGIC - **天気の情報**: 旅行や配送の相談に使う
+# MAGIC - **在庫の確認**: 商品が倉庫にあるかを答える
+# MAGIC - **データベースの検索**: 注文の履歴やお客様の情報を調べる
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## セットアップ
+# MAGIC ## 準備: ライブラリのインストール、モデルの選択、クライアントの用意
+# MAGIC
+# MAGIC 次の3つのセルで、これから使う道具をそろえます（Exercise 1 とほぼ同じです）。
+# MAGIC - **ライブラリのインストール**: LLM を呼び出す `databricks-openai` と、やり取りを記録する `mlflow-skinny` を入れて、Python を再起動します。1〜2分かかります
+# MAGIC - **モデルの選択**: 使うモデルをランダムに1つ選びます。ここでは、ツールの結果を受け取って会話を続けられるモデルだけを候補にしています。`databricks-gemma-3-12b` は、ツールを使う依頼までは返せますが、ツールの結果を受け取って答える2往復目に対応していないため、候補から外しています
+# MAGIC - **クライアントの初期化**: LLM を呼び出す窓口（`client`）と、回答の文章だけを取り出す関数 `get_text` を用意し、やり取りを「トレース」として記録する設定をします
 
 # COMMAND ----------
 
@@ -36,16 +52,16 @@
 # DBTITLE 1,モデルの選択
 import random
 
-# ツールの実行結果を受け取って会話を続けられる（multi-turn tool calls に対応した）モデル。
-# databricks-gemma-3-12b はツールの呼び出しまではできるが、結果を返す2往復目に対応していないため外している
+# ツールの結果を受け取って会話を続けられる（multi-turn tool calls に対応した）モデルだけを候補にする。
+# databricks-gemma-3-12b はツールを使う依頼までは返せるが、結果を受け取って答える2往復目に対応していないため外している
 MODELS = [
     "databricks-gpt-oss-120b",
     "databricks-gpt-oss-20b",
     "databricks-qwen3-next-80b-a3b-instruct",
     "databricks-llama-4-maverick",
 ]
-MODEL_NAME = random.choice(MODELS)
-# MODEL_NAME = "databricks-gpt-oss-20b"  # 固定したい場合
+MODEL_NAME = random.choice(MODELS)  # 候補の中からランダムに1つ選ぶ
+# MODEL_NAME = "databricks-gpt-oss-20b"  # 特定のモデルを使いたい場合は、先頭の「# 」を消して書き換える
 
 print(MODEL_NAME + " が選択されました。")
 
@@ -55,10 +71,10 @@ print(MODEL_NAME + " が選択されました。")
 from databricks_openai import DatabricksOpenAI
 import json
 
-client = DatabricksOpenAI()
+client = DatabricksOpenAI()  # LLM を呼び出す窓口。ノートブックではログイン情報が自動で使われる
 
 def get_text(response_or_message):
-    """回答本文だけを取り出す（推論モデルが返すリスト形式にも対応）"""
+    """LLM から返ってきたデータから、回答の文章だけを取り出す（推論モデルが「考えた内容」と「回答」を分けて返す形にも対応）"""
     message = getattr(response_or_message, "choices", None)
     message = message[0].message if message else response_or_message
     content = message.content
@@ -66,7 +82,7 @@ def get_text(response_or_message):
         return "".join(block.get("text", "") for block in content if block.get("type") == "text")
     return content or ""
 
-# ツール呼び出しの流れを MLflow トレースで確認できるようにする
+# LLM の呼び出しを MLflow で自動的に記録する。各セルの下の「トレース」から、ツールを使った流れを確認できる
 import mlflow
 mlflow.openai.autolog()
 
@@ -75,9 +91,15 @@ print("✅ クライアントの初期化が完了しました")
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 1: シンプルなFunction Calling - 天気情報取得
+# MAGIC ## Step 1: ツールを1つ渡して、LLM が使おうとするかを見る
 # MAGIC
-# MAGIC まず、1つのツールを定義して、LLMがそれを呼び出す様子を観察します。
+# MAGIC **この Step でやること**:
+# MAGIC 1. 「指定した都市の天気を調べる」ツールの説明を書きます。説明には、ツールの名前、何をするツールか、どんな引数（都市名、温度の単位）を受け取るかを書きます
+# MAGIC 2. 「東京の天気を教えてください」という質問と、ツールの説明を一緒に LLM に送ります
+# MAGIC
+# MAGIC **なぜやるか**: LLM はツールを自分で動かすわけではありません。質問を読んで「このツールを、この引数で使ってほしい」という依頼を返すだけです。まずその依頼の中身を見ます。
+# MAGIC
+# MAGIC **見るところ**: 「LLMがツールを呼び出しました」と表示され、ツール名に `get_current_weather`、引数に `東京` が入っているか。ここではまだツールは実際に動いていません。
 
 # COMMAND ----------
 
@@ -113,11 +135,11 @@ print(json.dumps(tools, indent=2, ensure_ascii=False))
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ### 💡 ツール定義のポイント
-# MAGIC - `name`: ツールの識別名（関数名に対応）
-# MAGIC - `description`: LLMがツールを選択する際の判断材料となる重要な説明
-# MAGIC - `parameters`: JSON Schemaで引数を定義
-# MAGIC - `required`: 必須引数のリスト
+# MAGIC ### 💡 ツールの説明に書くもの
+# MAGIC - `name`: ツールの名前です。あとで、この名前を見てどの関数を動かすかを決めます
+# MAGIC - `description`: 何をするツールかの説明です。LLM は、この説明を読んでツールを使うかどうかを判断するので、いちばん大事な部分です
+# MAGIC - `parameters`: ツールが受け取る引数の一覧と、それぞれの種類（文字、数 など）です。JSON スキーマ（JSON の型紙）の書き方で書きます
+# MAGIC - `required`: 必ず渡してほしい引数の一覧です
 
 # COMMAND ----------
 
@@ -162,21 +184,25 @@ else:
 
 # MAGIC %md
 # MAGIC ### 🔍 観察ポイント
-# MAGIC - LLMは「東京の天気」という自然言語を理解し、`get_current_weather`関数を呼び出すことを決定
-# MAGIC - 引数`location`に「東京」を自動的に抽出
-# MAGIC - `unit`は指定されていないため、デフォルトまたは省略される可能性がある
+# MAGIC - 「東京の天気」という日本語の質問から、LLM が `get_current_weather` を使うべきだと判断しています
+# MAGIC - 引数の `location` に「東京」が入っています。質問の文章から、必要な値を取り出しているということです
+# MAGIC - `unit`（温度の単位）は質問に書かれていないので、省かれるか、モデルが決めた値が入ります
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 2: 実際のツール関数を実装する
+# MAGIC ## Step 2: ツールの中身（関数）を作る
 # MAGIC
-# MAGIC LLMは関数を実際には実行しません。開発者が実装する必要があります。
+# MAGIC **この Step でやること**: Step 1 で説明を書いたツールの中身を、Python の関数として作ります。本物の天気サービスにはつながず、都市ごとに決まった天気を返すモック（作り物）です。
+# MAGIC
+# MAGIC **なぜやるか**: LLM はツールを使う依頼を返すだけなので、実際に動かすプログラムは人が用意する必要があります。ここで作る関数が、その「実際に動かす部分」です。
+# MAGIC
+# MAGIC **見るところ**: テストとして東京の天気を調べた結果（気温・天候・湿度）が表示されます。
 
 # COMMAND ----------
 
 # DBTITLE 1,モック天気APIの実装
-# LLM が英語の都市名で呼んできた場合にも対応する
+# LLM が英語の都市名（Tokyo など）で依頼してきた場合にも、日本語の名前に直して扱えるようにする
 CITY_ALIASES = {"tokyo": "東京", "osaka": "大阪", "new york": "ニューヨーク", "london": "ロンドン",
                 "sydney": "シドニー", "sapporo": "札幌", "nagoya": "名古屋"}
 
@@ -185,8 +211,8 @@ def normalize_city(name: str) -> str:
 
 def get_current_weather(location: str, unit: str = "celsius") -> dict:
     """
-    天気情報を取得する関数（モック実装）
-    実際のプロダクションでは、OpenWeatherMap APIなどを呼び出す
+    指定した都市の天気を返す関数（モック: 決まった値を返す作り物）
+    実際のサービスでは、ここで天気情報のサービス（OpenWeatherMap など）の API を呼び出す
     """
     location = normalize_city(location)
     # モックデータ
@@ -233,16 +259,24 @@ print(json.dumps(test_result, indent=2, ensure_ascii=False))
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 3: マルチターン会話 - ツール実行結果をLLMに返す
+# MAGIC ## Step 3: ツールの結果を LLM に返して、回答を作らせる
 # MAGIC
-# MAGIC Function Callingの完全なフローを実装します。
+# MAGIC **この Step でやること**: Function Calling の流れをひと通りつなげた関数 `run_conversation` を作り、3つの質問で試します。流れは次のとおりです。
+# MAGIC 1. 質問とツールの説明を LLM に送る
+# MAGIC 2. LLM がツールを使う依頼を返したら、その引数で Step 2 の関数を実際に動かす
+# MAGIC 3. ツールの結果を、`role` を `tool` にしたメッセージとして会話に加え、もう一度 LLM に送る
+# MAGIC 4. LLM が、ツールの結果をもとに人が読む文章で回答する
+# MAGIC
+# MAGIC **なぜやるか**: ツールを動かしただけでは、結果はただのデータです。それを LLM に返すことで、質問に合った自然な文章の回答になります。
+# MAGIC
+# MAGIC **見るところ**: 「ツール呼び出し」「ツールの実行結果」「最終回答」の順に表示されます。3つめの「機械学習とは何ですか？」は天気と関係がないので、ツールを使わずにそのまま答えるはずです。
 
 # COMMAND ----------
 
 # DBTITLE 1,完全なFunction Callingフローの実装
 def run_conversation(user_query: str) -> str:
     """
-    ユーザーの質問に対して、必要に応じてツールを呼び出し、最終回答を返す
+    質問を LLM に送り、ツールを使う依頼が返ってきたらツールを動かし、その結果を LLM に返して最終的な回答を作る
     """
     # 会話履歴
     messages = [{"role": "user", "content": user_query}]
@@ -332,22 +366,25 @@ answer3 = run_conversation("機械学習とは何ですか？")
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ### 💡 マルチターンフローの理解
+# MAGIC ### 💡 流れのまとめ
+# MAGIC 1. **利用者 → LLM**: 質問を、ツールの説明と一緒に送る
+# MAGIC 2. **LLM → プログラム**: 「このツールを、この引数で使ってほしい」という依頼を JSON で返す
+# MAGIC 3. **プログラム**: 依頼どおりに関数を動かす
+# MAGIC 4. **プログラム → LLM**: 関数の結果を `role: tool` のメッセージとして返す
+# MAGIC 5. **LLM → 利用者**: 結果をもとに、文章で回答する
 # MAGIC
-# MAGIC 1. **ユーザー → LLM**: 質問を投げる（ツール定義付き）
-# MAGIC 2. **LLM → 開発者**: ツール呼び出し要求（JSON形式）
-# MAGIC 3. **開発者 → API**: 実際のツール実行
-# MAGIC 4. **開発者 → LLM**: 実行結果を`role: tool`メッセージとして返す
-# MAGIC 5. **LLM → ユーザー**: 結果を自然言語で要約して回答
-# MAGIC
-# MAGIC これが **AIエージェント** の基本動作パターンです。
+# MAGIC LLM が考えて依頼し、プログラムが実際に動かす、という役割分担が、**AI エージェント**（自分で考えて作業を進める AI）の基本の動きです。
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 4: 複数のツールを定義する
+# MAGIC ## Step 4: ツールを3つに増やして、LLM に選ばせる
 # MAGIC
-# MAGIC 実際のアプリケーションでは、複数のツールから適切なものをLLMが選択します。
+# MAGIC **この Step でやること**: 天気に加えて、「商品の在庫を確認する」「送料を計算する」ツールを用意し、3つのツールをまとめて LLM に渡します。そのうえで、在庫や送料についての質問を3つ送ります。
+# MAGIC
+# MAGIC **なぜやるか**: 実際のアプリでは、たくさんのツールの中から、質問に合うものを LLM が選びます。ツールの説明（`description`）をもとに、正しく選べるかを確かめます。
+# MAGIC
+# MAGIC **見るところ**: 質問ごとに「ツール: ○○」と表示される名前が、質問の内容に合っているか（在庫の質問なら `check_inventory`、送料の質問なら `calculate_shipping_cost`）。
 
 # COMMAND ----------
 
@@ -581,24 +618,28 @@ run_multi_tool_conversation("大阪倉庫のワイヤレスマウスの在庫は
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ### 🎯 LLMのツール選択能力
+# MAGIC ### 🎯 LLM がツールを選ぶしくみ
+# MAGIC - 質問の内容と、各ツールの `description` を照らし合わせて、合うツールを選んでいます
+# MAGIC - ツールが増えても正しく選べるのは、それぞれの説明がはっきり書かれているからです
 # MAGIC
-# MAGIC 注目すべきポイント：
-# MAGIC - LLMは質問内容から**適切なツールを自動選択**している
-# MAGIC - 複数ツールがあっても、混乱せずに正しいツールを呼び出す
-# MAGIC - これはツールの`description`が明確に書かれているため
-# MAGIC
-# MAGIC **良いdescriptionの書き方**：
-# MAGIC - 具体的な使用例を含める
-# MAGIC - ツールが「何をするか」だけでなく「いつ使うべきか」も説明
-# MAGIC - 他のツールとの違いを明確にする
+# MAGIC **よい説明の書き方**:
+# MAGIC - そのツールが「何をするか」だけでなく、「どんなときに使うか」も書く
+# MAGIC - 受け取る引数の例を書く（例: 「都市名を日本語で（例: 東京）」）
+# MAGIC - ほかのツールとの違いが分かるように書く
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 5: tool_choiceパラメータの制御
+# MAGIC ## Step 5: ツールを使うかどうかを、こちらで指定する（tool_choice）
 # MAGIC
-# MAGIC ツールの呼び出し方を制御できます。
+# MAGIC **この Step でやること**: 「こんにちは、何か手伝えることはありますか？」というツールが要らない質問を、`tool_choice` の設定を3通りに変えて送ります。
+# MAGIC - `auto`: ツールを使うかどうかを LLM に任せる（ふつうはこれ）
+# MAGIC - `required`: 必ずどれかのツールを使わせる
+# MAGIC - `none`: ツールを使わせない
+# MAGIC
+# MAGIC **なぜやるか**: アプリによっては、必ずツールを使わせたい場面や、逆に使わせたくない場面があります。
+# MAGIC
+# MAGIC **見るところ**: `auto` と `none` ではツールを使わずにあいさつを返し、`required` ではツールが要らない質問でも、何かのツールを使おうとします。
 
 # COMMAND ----------
 
@@ -662,23 +703,24 @@ else:
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ### 💡 tool_choiceの使い分け
-# MAGIC
-# MAGIC - **`auto`**: 通常のチャットボット（LLMの判断に任せる）
-# MAGIC - **`required`**: 必ず何らかのアクションを実行させたい場合（データ抽出パイプラインなど）
-# MAGIC - **`none`**: ツール呼び出しを一時的に無効化（通常の会話モード）
-# MAGIC - **特定関数の指定**: 特定のワークフローで決まったツールのみ使用
+# MAGIC ### 💡 tool_choice の使い分け
+# MAGIC - **`auto`**: ふつうのチャットボット。使うかどうかは LLM の判断に任せる
+# MAGIC - **`required`**: 必ず何かの操作をさせたいとき（たとえば、文章から必ず情報を取り出して登録させる処理）
+# MAGIC - **`none`**: 一時的にツールを使わせず、会話だけさせたいとき
+# MAGIC - **特定のツールを指定**: 決まった手順の中で、決まったツールだけを使わせたいとき
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 6: エージェントループ - ツールを何度でも呼べるようにする
+# MAGIC ## Step 6: エージェントループ — ツールを何度でも続けて使えるようにする
 # MAGIC
-# MAGIC Step 3〜4 の関数は「ツールを1回呼んだら終わり」でした。
-# MAGIC 実際のAIエージェントは、ツールの結果を見て **次に何をするかをLLMが決め、必要なら別のツールを続けて呼びます**。
+# MAGIC Step 3 と Step 4 の関数は、「ツールを1回使ったら、そこで回答して終わり」でした。実際の AI エージェントは、ツールの結果を見て **次に何をするかを LLM が決め、必要なら別のツールを続けて使います**。
 # MAGIC
-# MAGIC ここでは、LLMがツールを呼ばなくなるまで繰り返す `while` ループを書きます。
-# MAGIC このループのように、LLMの外側でツールの実行・履歴の管理・回数の上限などを受け持つプログラムを **ハーネス** と呼びます。
+# MAGIC **この Step でやること**: LLM がツールを使わなくなるまで、「LLM を呼ぶ → ツールを動かす → 結果を返す」をくり返す関数 `run_agent` を作ります。くり返しには Python の `for` を使い、多くても `max_steps` 回（ここでは 5 回）で止めるようにします。そのうえで、「天気を調べて、その結果によって確認する商品を変える」のように、2つのツールを順番に使わないと答えられない質問を送ります。
+# MAGIC
+# MAGIC このくり返しのように、LLM の外側で、ツールを動かす・会話の履歴を管理する・回数の上限を決める、といった役目を受け持つプログラムを **ハーネス** と呼びます。
+# MAGIC
+# MAGIC **見るところ**: 「ステップ1」「ステップ2」と、ツールを使った順番が表示されます。1つめのツールの結果（天気や在庫の数）を見てから、2つめのツールを選んでいるかを確かめてください。
 
 # COMMAND ----------
 
@@ -690,7 +732,7 @@ TOOL_FUNCTIONS = {
 }
 
 def run_agent(user_query: str, max_steps: int = 5) -> str:
-    """LLMがツールを呼ばなくなるまで、ツール実行とLLM呼び出しを繰り返す"""
+    """LLM がツールを使わなくなるまで、「LLM を呼ぶ → ツールを動かす → 結果を返す」をくり返す（多くても max_steps 回）"""
     messages = [
         {"role": "system", "content": "あなたは通販サイトのアシスタントです。必要に応じてツールを何度でも使い、日本語で簡潔に答えてください。"},
         {"role": "user", "content": user_query},
@@ -706,11 +748,11 @@ def run_agent(user_query: str, max_steps: int = 5) -> str:
         message = response.choices[0].message
         messages.append(message)
 
-        if not message.tool_calls:          # ツールを呼ばなければ、それが最終回答
+        if not message.tool_calls:          # ツールを使う依頼がなければ、それが最終的な回答
             print(f"【最終回答（{step}回目のLLM呼び出し）】\n{get_text(message)}")
             return get_text(message)
 
-        for tool_call in message.tool_calls:  # 要求されたツールを実行して結果を返す
+        for tool_call in message.tool_calls:  # 依頼されたツールを動かし、結果を会話に加える
             args = json.loads(tool_call.function.arguments)
             result = TOOL_FUNCTIONS[tool_call.function.name](**args)
             print(f"ステップ{step}: {tool_call.function.name}({json.dumps(args, ensure_ascii=False)})")
@@ -737,79 +779,68 @@ run_agent("東京倉庫にノートパソコンは何台ありますか？在庫
 
 # MAGIC %md
 # MAGIC ### 💡 観察ポイント
-# MAGIC - 1つ目のツールの結果（天気・在庫数）を見てから、LLMが2つ目のツールを選んでいる
-# MAGIC - どのツールをどの順で呼ぶかはコードに書いていない。LLMが判断している
-# MAGIC - `max_steps` は、LLMが同じツールを呼び続けて止まらなくなるのを防ぐ安全装置
-# MAGIC - セルの下の **トレース** を開くと、LLM呼び出しとツール実行の順番を確認できる
+# MAGIC - 1つめのツールの結果（天気や在庫の数）を見てから、LLM が2つめのツールを選んでいます
+# MAGIC - どのツールをどの順番で使うかは、プログラムには書いていません。LLM が判断しています
+# MAGIC - モデルによっては、1つめのツールの結果だけで答えてしまうこともあります。小さいモデルほど手順を省きやすい傾向があるので、モデルを変えて比べてみてください
+# MAGIC - `max_steps` は、LLM が同じツールを使い続けて止まらなくなるのを防ぐための安全装置です
+# MAGIC - セルの下の **トレース** を開くと、LLM の呼び出しとツールの実行が、どの順番で行われたかを確かめられます
 # MAGIC
-# MAGIC 実務では、このループを自分で書く代わりに LangGraph や OpenAI Agents SDK などのフレームワークを使ったり、
-# MAGIC ツールを **MCP（Model Context Protocol）** で公開して、どのエージェントからも同じ方法で呼べるようにしたりします。
+# MAGIC 実際の開発では、このくり返しを自分で書く代わりに、LangGraph や OpenAI Agents SDK といった、エージェントを作るためのライブラリを使うことがよくあります。また、ツールを **MCP（Model Context Protocol）** という共通の決まりに沿って公開しておくと、どのエージェントからも同じ方法で使えるようになります。AI エージェントについては、次回の講義で詳しく扱います。
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## 🎯 Exercise 3のまとめ
+# MAGIC ## 🎯 Exercise 3 のまとめ
 # MAGIC
-# MAGIC このExerciseで学んだこと：
+# MAGIC 1. **Function Calling の仕組み**
+# MAGIC    - LLM はツールを自分で動かさない。「このツールを、この引数で使ってほしい」という依頼を JSON で返すだけ
+# MAGIC    - ツールを実際に動かし、結果を `role: tool` のメッセージで LLM に返すのは、プログラムの役目
 # MAGIC
-# MAGIC ### 技術面
-# MAGIC 1. **Function Callingの仕組み**
-# MAGIC    - LLMは関数を実際には実行しない（JSONを生成するだけ）
-# MAGIC    - 開発者が実際のツール実行とLLMへの結果返却を担当
-# MAGIC    - `role: tool`メッセージで結果をLLMに渡す
+# MAGIC 2. **ツールの説明の書き方**
+# MAGIC    - `description` に、何をするか・どんなときに使うかを具体的に書く
+# MAGIC    - 引数の種類と、必ず必要な引数（`required`）を決める
 # MAGIC
-# MAGIC 2. **ツール定義のベストプラクティス**
-# MAGIC    - 明確で具体的な`description`を書く
-# MAGIC    - JSON Schemaで引数の型と制約を定義
-# MAGIC    - `required`で必須引数を明示
+# MAGIC 3. **ツールを使った会話の流れ**
+# MAGIC    - 利用者 → LLM → ツールを動かす → LLM → 利用者
 # MAGIC
-# MAGIC 3. **マルチターン会話フロー**
-# MAGIC    - ユーザー → LLM → ツール実行 → LLM → ユーザー
-# MAGIC    - 会話履歴の管理が重要
-# MAGIC
-# MAGIC 4. **tool_choiceによる制御**
-# MAGIC    - `auto`, `required`, `none`の使い分け
-# MAGIC    - 特定関数を強制的に呼び出す方法
+# MAGIC 4. **tool_choice**
+# MAGIC    - `auto` / `required` / `none` で、ツールを使うかどうかをこちらで指定できる
 # MAGIC
 # MAGIC 5. **エージェントループ（ハーネス）**
-# MAGIC    - ツールを呼ばなくなるまで「LLM呼び出し → ツール実行」を繰り返す
-# MAGIC    - 回数の上限などの安全装置はハーネス側で持つ
+# MAGIC    - ツールを使わなくなるまで「LLM を呼ぶ → ツールを動かす」をくり返すと、複数のツールを順番に使える
+# MAGIC    - 回数の上限などの安全装置は、ハーネスの側で持つ
 # MAGIC
-# MAGIC ### ビジネス面
-# MAGIC 6. **実用的なユースケース**
-# MAGIC    - カスタマーサポートボット（在庫確認、配送料金計算）
-# MAGIC    - バーチャルアシスタント（天気情報、スケジュール管理）
-# MAGIC    - 社内ヘルプデスク（ドキュメント検索、システム操作）
+# MAGIC 6. **使われている場面**
+# MAGIC    - 問い合わせ対応のチャットボット（在庫の確認、送料の計算）
+# MAGIC    - 個人向けのアシスタント（天気、予定の管理）
+# MAGIC    - 社内のヘルプデスク（文書の検索、システムの操作）
 
 # COMMAND ----------
 
 # MAGIC %md
 # MAGIC ## 🚀 この先に進むなら
 # MAGIC
-# MAGIC - **MCP（Model Context Protocol）**: エージェントとツールをつなぐ共通規格。Databricks では Unity Catalog の関数や Genie を MCP サーバーとして公開できる
-# MAGIC - **Unity Catalog 関数をツールにする**: SQL や Python の関数を Unity Catalog に登録し、権限管理つきでエージェントから呼ぶ
-# MAGIC - **Human-in-the-Loop**: 送金やメール送信など重要な操作は、実行前に人の承認を挟む
-# MAGIC - **RAG**: ベクトル検索（Databricks AI Search）をツールの1つとして渡し、社内文書を検索させる
+# MAGIC - **MCP（Model Context Protocol）**: エージェントとツールをつなぐための共通の決まりです。Databricks では、Unity Catalog（データや AI の部品をまとめて管理する仕組み）の関数や、データに質問できる Genie を、MCP の形で公開できます
+# MAGIC - **Unity Catalog の関数をツールにする**: SQL や Python で書いた関数を Unity Catalog に登録すると、誰が使ってよいかを管理したうえで、エージェントから使えます
+# MAGIC - **Human-in-the-Loop（人の確認を挟む）**: 送金やメールの送信など、取り消しにくい操作は、実行する前に人が確認する手順を入れます
+# MAGIC - **RAG（検索してから答える）**: 社内の文書を検索するツールを渡し、検索結果をもとに答えさせます。Databricks では AI Search（ベクトル検索）を使います
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## 📝 発展課題（オプション）
+# MAGIC ## 📝 時間があれば試してみよう
 # MAGIC
-# MAGIC 時間があれば、以下にチャレンジしてください：
+# MAGIC 1. **新しいツールを追加する**
+# MAGIC    - `send_email(to, subject, body)`: メールを送る（モックでよい）
+# MAGIC    - `create_calendar_event(title, date, time)`: 予定を登録する
+# MAGIC    - `search_documents(query)`: 社内の文書を検索する
 # MAGIC
-# MAGIC 1. **新しいツールを追加**
-# MAGIC    - `send_email(to, subject, body)`: メール送信
-# MAGIC    - `create_calendar_event(title, date, time)`: カレンダー登録
-# MAGIC    - `search_documents(query)`: 社内ドキュメント検索
+# MAGIC 2. **ツールが失敗したときの扱い**
+# MAGIC    - ツールがエラーを返したら、そのエラーの内容を LLM に返して、言い直しやほかの方法を考えさせる
 # MAGIC
-# MAGIC 2. **エラーハンドリング**
-# MAGIC    - ツール実行が失敗した場合の処理
-# MAGIC    - LLMに再試行を促す
+# MAGIC 3. **run_agent にツールを足す**
+# MAGIC    - 注文を作る `create_order` を足して、「在庫を確認して、あれば注文して」という依頼を1回でやらせる
 # MAGIC
-# MAGIC 3. **ツールを増やす**
-# MAGIC    - `run_agent` に新しいツール（例: 注文を作成する `create_order`）を足し、在庫確認から注文までを1回の依頼でやらせる
-# MAGIC
-# MAGIC 4. **実際のAPIとの統合**
-# MAGIC    - OpenWeatherMap APIを実際に呼び出す
-# MAGIC    - Databricks SQLでデータベースクエリを実行
+# MAGIC 4. **本物のサービスとつなぐ**
+# MAGIC    - 天気の関数を、OpenWeatherMap などの本物の API を呼ぶように書き換える
+# MAGIC    - Databricks SQL でテーブルを検索する関数をツールにする
