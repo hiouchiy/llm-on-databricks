@@ -12,12 +12,13 @@
 # MAGIC - Databricks Free Edition で実行できます
 # MAGIC
 # MAGIC ## 注意事項
-# MAGIC Databricks Foundation Model APIの`strict: True`モードでは、以下の制約はサポートされていません：
+# MAGIC `strict: True` のとき、次のような値の範囲の制約を受け付けるかどうかはモデルによって違います。
 # MAGIC - 数値の `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`
 # MAGIC - 配列の `minItems`, `maxItems`
 # MAGIC - 文字列の `minLength`, `maxLength`
 # MAGIC
-# MAGIC これらの制約は**description**に記載し、LLMに自然言語で指示します。
+# MAGIC 2026年12月に試したところ、gpt-oss・Llama 4 Maverick・Qwen3-Next ではエラーにならず、`databricks-gemma-3-12b` ではエラー（`Invalid JSON schema`）になりました。
+# MAGIC このノートブックはモデルをランダムに選ぶので、どのモデルでも動くように、これらの制約は **description** に書いて LLM に自然言語で指示します。
 
 # COMMAND ----------
 
