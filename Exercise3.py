@@ -6,7 +6,11 @@
 # MAGIC - LLMが外部ツール/APIを呼び出す仕組みを理解する
 # MAGIC - `tools`パラメータと`tool_choice`の使い方を学ぶ
 # MAGIC - マルチターン会話でのツール実行フローを実装する
-# MAGIC - 次回のAIエージェント講義への基盤を構築する
+# MAGIC - ツール呼び出しを繰り返す「エージェントループ」を自分で書き、AIエージェントの仕組みをつかむ
+# MAGIC
+# MAGIC ## 実行環境
+# MAGIC - サーバーレス（CPU）。右側の「環境」パネルで **環境バージョン 6** を選んでください
+# MAGIC - Databricks Free Edition で実行できます
 # MAGIC
 # MAGIC ## ビジネス背景
 # MAGIC カスタマーサポートボットやバーチャルアシスタントでは、LLMが以下のような外部システムと連携する必要があります：
@@ -24,26 +28,47 @@
 # COMMAND ----------
 
 # DBTITLE 1,必要なライブラリのインストール
-# MAGIC %pip install --upgrade databricks-sdk openai
-# MAGIC dbutils.library.restartPython()
+# MAGIC %pip install --upgrade databricks-openai mlflow-skinny
+# MAGIC %restart_python
 
 # COMMAND ----------
 
+# DBTITLE 1,モデルの選択
 import random
-MODEL_NAME = random.choice(["databricks-llama-4-maverick", "databricks-qwen3-next-80b-a3b-instruct"])
+
+# ツールの実行結果を受け取って会話を続けられる（multi-turn tool calls に対応した）モデル。
+# databricks-gemma-3-12b はツールの呼び出しまではできるが、結果を返す2往復目に対応していないため外している
+MODELS = [
+    "databricks-gpt-oss-120b",
+    "databricks-gpt-oss-20b",
+    "databricks-qwen3-next-80b-a3b-instruct",
+    "databricks-llama-4-maverick",
+]
+MODEL_NAME = random.choice(MODELS)
+# MODEL_NAME = "databricks-gpt-oss-20b"  # 固定したい場合
+
 print(MODEL_NAME + " が選択されました。")
 
 # COMMAND ----------
 
 # DBTITLE 1,クライアントの初期化
-from databricks.sdk import WorkspaceClient
-from openai import OpenAI
+from databricks_openai import DatabricksOpenAI
 import json
-from typing import Literal
 
-# WorkspaceClientの初期化
-w = WorkspaceClient()
-client = w.serving_endpoints.get_open_ai_client()
+client = DatabricksOpenAI()
+
+def get_text(response_or_message):
+    """回答本文だけを取り出す（推論モデルが返すリスト形式にも対応）"""
+    message = getattr(response_or_message, "choices", None)
+    message = message[0].message if message else response_or_message
+    content = message.content
+    if isinstance(content, list):
+        return "".join(block.get("text", "") for block in content if block.get("type") == "text")
+    return content or ""
+
+# ツール呼び出しの流れを MLflow トレースで確認できるようにする
+import mlflow
+mlflow.openai.autolog()
 
 print("✅ クライアントの初期化が完了しました")
 
@@ -68,7 +93,7 @@ tools = [
                 "properties": {
                     "location": {
                         "type": "string",
-                        "description": "都市名（例: 東京, 大阪, ニューヨーク）"
+                        "description": "都市名を日本語で（例: 東京, 大阪, ニューヨーク）"
                     },
                     "unit": {
                         "type": "string",
@@ -131,7 +156,7 @@ if message.tool_calls:
         print(json.dumps(args, indent=2, ensure_ascii=False))
 else:
     print("\n⚠️ ツールは呼び出されませんでした")
-    print(f"通常の応答: {message.content}")
+    print(f"通常の応答: {get_text(message)}")
 
 # COMMAND ----------
 
@@ -151,11 +176,19 @@ else:
 # COMMAND ----------
 
 # DBTITLE 1,モック天気APIの実装
+# LLM が英語の都市名で呼んできた場合にも対応する
+CITY_ALIASES = {"tokyo": "東京", "osaka": "大阪", "new york": "ニューヨーク", "london": "ロンドン",
+                "sydney": "シドニー", "sapporo": "札幌", "nagoya": "名古屋"}
+
+def normalize_city(name: str) -> str:
+    return CITY_ALIASES.get(name.strip().lower(), name)
+
 def get_current_weather(location: str, unit: str = "celsius") -> dict:
     """
     天気情報を取得する関数（モック実装）
     実際のプロダクションでは、OpenWeatherMap APIなどを呼び出す
     """
+    location = normalize_city(location)
     # モックデータ
     weather_data = {
         "東京": {"temperature": 15, "condition": "曇り", "humidity": 65},
@@ -265,16 +298,16 @@ def run_conversation(user_query: str) -> str:
         # Step 5: ツール実行結果を含めて再度LLMに問い合わせ
         print("\nStep 2: ツール実行結果をLLMに渡して最終回答を生成中...\n")
         second_response = client.chat.completions.create(
-            model="databricks-meta-llama-3-3-70b-instruct",
+            model=MODEL_NAME,
             messages=messages
         )
         
-        final_answer = second_response.choices[0].message.content
+        final_answer = get_text(second_response)
         
     else:
         # ツール呼び出しなし
         print("⚠️ ツールは使用されませんでした\n")
-        final_answer = response_message.content
+        final_answer = get_text(response_message)
     
     print(f"{'='*60}")
     print(f"【最終回答】")
@@ -307,7 +340,7 @@ answer3 = run_conversation("機械学習とは何ですか？")
 # MAGIC 4. **開発者 → LLM**: 実行結果を`role: tool`メッセージとして返す
 # MAGIC 5. **LLM → ユーザー**: 結果を自然言語で要約して回答
 # MAGIC
-# MAGIC これが**AIエージェント**の基本動作パターンです！
+# MAGIC これが **AIエージェント** の基本動作パターンです。
 
 # COMMAND ----------
 
@@ -330,7 +363,7 @@ multi_tools = [
                 "properties": {
                     "location": {
                         "type": "string",
-                        "description": "都市名"
+                        "description": "都市名を日本語で（例: 東京, 大阪）"
                     },
                     "unit": {
                         "type": "string",
@@ -374,11 +407,11 @@ multi_tools = [
                 "properties": {
                     "from_location": {
                         "type": "string",
-                        "description": "発送元の都市名"
+                        "description": "発送元の都市名を日本語で（例: 東京）"
                     },
                     "to_location": {
                         "type": "string",
-                        "description": "配送先の都市名"
+                        "description": "配送先の都市名を日本語で（例: 大阪）"
                     },
                     "weight_kg": {
                         "type": "number",
@@ -432,6 +465,7 @@ def check_inventory(product_name: str, warehouse: str = None) -> dict:
 
 def calculate_shipping_cost(from_location: str, to_location: str, weight_kg: float) -> dict:
     """配送料金計算（モック実装）"""
+    from_location, to_location = normalize_city(from_location), normalize_city(to_location)
     # 基本料金
     base_rate = 500
     
@@ -517,9 +551,9 @@ def run_multi_tool_conversation(user_query: str) -> str:
             model=MODEL_NAME,
             messages=messages
         )
-        final_answer = second_response.choices[0].message.content
+        final_answer = get_text(second_response)
     else:
-        final_answer = response_message.content
+        final_answer = get_text(response_message)
     
     print(f"{'='*60}")
     print(f"【最終回答】")
@@ -588,7 +622,7 @@ if response_auto.choices[0].message.tool_calls:
     print("→ ツールを呼び出しました")
 else:
     print("→ ツールを呼び出しませんでした")
-    print(f"応答: {response_auto.choices[0].message.content}")
+    print(f"応答: {get_text(response_auto)}")
 
 print("\n" + "="*60 + "\n")
 
@@ -623,7 +657,7 @@ if response_none.choices[0].message.tool_calls:
     print("→ ツールを呼び出しました")
 else:
     print("→ ツールを呼び出しませんでした")
-    print(f"応答: {response_none.choices[0].message.content}")
+    print(f"応答: {get_text(response_none)}")
 
 # COMMAND ----------
 
@@ -634,6 +668,82 @@ else:
 # MAGIC - **`required`**: 必ず何らかのアクションを実行させたい場合（データ抽出パイプラインなど）
 # MAGIC - **`none`**: ツール呼び出しを一時的に無効化（通常の会話モード）
 # MAGIC - **特定関数の指定**: 特定のワークフローで決まったツールのみ使用
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Step 6: エージェントループ - ツールを何度でも呼べるようにする
+# MAGIC
+# MAGIC Step 3〜4 の関数は「ツールを1回呼んだら終わり」でした。
+# MAGIC 実際のAIエージェントは、ツールの結果を見て **次に何をするかをLLMが決め、必要なら別のツールを続けて呼びます**。
+# MAGIC
+# MAGIC ここでは、LLMがツールを呼ばなくなるまで繰り返す `while` ループを書きます。
+# MAGIC このループのように、LLMの外側でツールの実行・履歴の管理・回数の上限などを受け持つプログラムを **ハーネス** と呼びます。
+
+# COMMAND ----------
+
+# DBTITLE 1,エージェントループの実装
+TOOL_FUNCTIONS = {
+    "get_current_weather": get_current_weather,
+    "check_inventory": check_inventory,
+    "calculate_shipping_cost": calculate_shipping_cost,
+}
+
+def run_agent(user_query: str, max_steps: int = 5) -> str:
+    """LLMがツールを呼ばなくなるまで、ツール実行とLLM呼び出しを繰り返す"""
+    messages = [
+        {"role": "system", "content": "あなたは通販サイトのアシスタントです。必要に応じてツールを何度でも使い、日本語で簡潔に答えてください。"},
+        {"role": "user", "content": user_query},
+    ]
+    print(f"【ユーザーの質問】{user_query}\n")
+
+    for step in range(1, max_steps + 1):
+        response = client.chat.completions.create(
+            model=MODEL_NAME,
+            messages=messages,
+            tools=multi_tools,
+        )
+        message = response.choices[0].message
+        messages.append(message)
+
+        if not message.tool_calls:          # ツールを呼ばなければ、それが最終回答
+            print(f"【最終回答（{step}回目のLLM呼び出し）】\n{get_text(message)}")
+            return get_text(message)
+
+        for tool_call in message.tool_calls:  # 要求されたツールを実行して結果を返す
+            args = json.loads(tool_call.function.arguments)
+            result = TOOL_FUNCTIONS[tool_call.function.name](**args)
+            print(f"ステップ{step}: {tool_call.function.name}({json.dumps(args, ensure_ascii=False)})")
+            print(f"  → {json.dumps(result, ensure_ascii=False)}")
+            messages.append({
+                "role": "tool",
+                "tool_call_id": tool_call.id,
+                "content": json.dumps(result, ensure_ascii=False),
+            })
+
+    return "ステップ数の上限に達しました"
+
+# COMMAND ----------
+
+# DBTITLE 1,複数のツールを順番に使う質問
+run_agent("大阪の天気を調べて、雨ならBluetoothイヤホンの大阪倉庫の在庫を、晴れならモニターの大阪倉庫の在庫を確認してください。")
+
+# COMMAND ----------
+
+# DBTITLE 1,結果を使って次の計算をする質問
+run_agent("東京倉庫にノートパソコンは何台ありますか？在庫があれば、2kgのノートパソコンを東京から大阪へ送る送料も教えてください。")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### 💡 観察ポイント
+# MAGIC - 1つ目のツールの結果（天気・在庫数）を見てから、LLMが2つ目のツールを選んでいる
+# MAGIC - どのツールをどの順で呼ぶかはコードに書いていない。LLMが判断している
+# MAGIC - `max_steps` は、LLMが同じツールを呼び続けて止まらなくなるのを防ぐ安全装置
+# MAGIC - セルの下の **トレース** を開くと、LLM呼び出しとツール実行の順番を確認できる
+# MAGIC
+# MAGIC 実務では、このループを自分で書く代わりに LangGraph や OpenAI Agents SDK などのフレームワークを使ったり、
+# MAGIC ツールを **MCP（Model Context Protocol）** で公開して、どのエージェントからも同じ方法で呼べるようにしたりします。
 
 # COMMAND ----------
 
@@ -661,8 +771,12 @@ else:
 # MAGIC    - `auto`, `required`, `none`の使い分け
 # MAGIC    - 特定関数を強制的に呼び出す方法
 # MAGIC
+# MAGIC 5. **エージェントループ（ハーネス）**
+# MAGIC    - ツールを呼ばなくなるまで「LLM呼び出し → ツール実行」を繰り返す
+# MAGIC    - 回数の上限などの安全装置はハーネス側で持つ
+# MAGIC
 # MAGIC ### ビジネス面
-# MAGIC 5. **実用的なユースケース**
+# MAGIC 6. **実用的なユースケース**
 # MAGIC    - カスタマーサポートボット（在庫確認、配送料金計算）
 # MAGIC    - バーチャルアシスタント（天気情報、スケジュール管理）
 # MAGIC    - 社内ヘルプデスク（ドキュメント検索、システム操作）
@@ -670,29 +784,12 @@ else:
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## 🚀 次回講義への橋渡し
+# MAGIC ## 🚀 この先に進むなら
 # MAGIC
-# MAGIC 今回学んだFunction Callingは、**AIエージェント**の基盤技術です。
-# MAGIC
-# MAGIC ### 今回 vs 次回
-# MAGIC
-# MAGIC **今回（Exercise 3）**:
-# MAGIC - 単一ツールの呼び出し
-# MAGIC - 開発者が明示的に会話フローを制御
-# MAGIC - ツール実行は1回のみ
-# MAGIC
-# MAGIC **次回（AIエージェント講義）**:
-# MAGIC - 複数ツールの連鎖的な呼び出し
-# MAGIC - LangGraphなどのフレームワークによる自動制御
-# MAGIC - ツールの実行結果に基づいて次のツールを決定
-# MAGIC - エラーハンドリングと再試行
-# MAGIC - メモリとコンテキストの管理
-# MAGIC
-# MAGIC ### 発展トピック
-# MAGIC - **Parallel Function Calling**: 複数ツールを並列実行
-# MAGIC - **Tool as Agent**: ツール自体が別のLLMを呼び出す
-# MAGIC - **Human-in-the-Loop**: 重要な操作は人間の承認を得る
-# MAGIC - **RAG (Retrieval-Augmented Generation)**: ツールとしての知識ベース検索
+# MAGIC - **MCP（Model Context Protocol）**: エージェントとツールをつなぐ共通規格。Databricks では Unity Catalog の関数や Genie を MCP サーバーとして公開できる
+# MAGIC - **Unity Catalog 関数をツールにする**: SQL や Python の関数を Unity Catalog に登録し、権限管理つきでエージェントから呼ぶ
+# MAGIC - **Human-in-the-Loop**: 送金やメール送信など重要な操作は、実行前に人の承認を挟む
+# MAGIC - **RAG**: ベクトル検索（Databricks AI Search）をツールの1つとして渡し、社内文書を検索させる
 
 # COMMAND ----------
 
@@ -710,8 +807,8 @@ else:
 # MAGIC    - ツール実行が失敗した場合の処理
 # MAGIC    - LLMに再試行を促す
 # MAGIC
-# MAGIC 3. **複数ツール連鎖**
-# MAGIC    - 「東京の天気を確認して、雨なら傘を注文」のような複合タスク
+# MAGIC 3. **ツールを増やす**
+# MAGIC    - `run_agent` に新しいツール（例: 注文を作成する `create_order`）を足し、在庫確認から注文までを1回の依頼でやらせる
 # MAGIC
 # MAGIC 4. **実際のAPIとの統合**
 # MAGIC    - OpenWeatherMap APIを実際に呼び出す

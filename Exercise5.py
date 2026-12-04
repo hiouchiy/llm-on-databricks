@@ -6,29 +6,42 @@
 # MAGIC - LoRA（Low-Rank Adaptation）を使った効率的なファインチューニングを学ぶ
 # MAGIC - 日本語データセットでのInstruction Tuningを実践する
 # MAGIC - ファインチューニング前後のモデル性能を比較する
-# MAGIC - Databricks環境でのGPUトレーニングを体験する
+# MAGIC - Databricks の GPU（AI Runtime）でのトレーニングを体験する
 # MAGIC
 # MAGIC ## 使用するもの
 # MAGIC - **ベースモデル**: unsloth/gemma-3-270m-it
 # MAGIC - **データセット**: bbz662bbz/databricks-dolly-15k-ja-gozarinnemon
-# MAGIC   - Databricks Dolly 15kの日本語訳版で、回答の語尾が「ござる」口調
+# MAGIC   - Databricks Dolly 15kの日本語訳版で、回答が「我、りんえもんは思う。〜でござる。知らんけど。」という口調になっている
 # MAGIC - **手法**: LoRA（Parameter-Efficient Fine-Tuning）
 # MAGIC - **ライブラリ**: Hugging Face Transformers, PEFT, TRL
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## ⚠️ 重要: GPU環境の確認
+# MAGIC ## ⚠️ 実行環境（GPU 必須）
 # MAGIC
-# MAGIC このNotebookは**GPU必須**です。以下のいずれかを使用してください：
+# MAGIC このノートブックは GPU で実行します。右上の接続先から次のように選んでください。
 # MAGIC
-# MAGIC 1. **Serverless GPU**（推奨）
-# MAGIC    - NotebookのConnect → Serverless GPU
-# MAGIC    - A10またはH100を選択
+# MAGIC 1. **接続先**: サーバーレス GPU（AI Runtime）
+# MAGIC 2. **アクセラレータ**: A10
+# MAGIC 3. **ベース環境**: AI v6（右側の「環境」パネルで選択）
 # MAGIC
-# MAGIC 2. **Single Node GPU Cluster**
-# MAGIC    - g4dn.xlarge以上のインスタンス
-# MAGIC    - Databricks Runtime 14.3 ML以降
+# MAGIC Free Edition で GPU を使えるのは、LinkedIn で本人確認を済ませたアカウントだけです。
+# MAGIC 本人確認をしていない場合は講師のデモを見てください。本人確認をした後で各自実行してもかまいません。
+# MAGIC
+# MAGIC 動作確認済みの環境（2026年12月）: AI v6（Python 3.12 / CUDA 13.0）+ A10。既定の設定（3,000件・1エポック）で、学習は数分で終わります。
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## セットアップ
+
+# COMMAND ----------
+
+# DBTITLE 1,必要なライブラリのインストール
+# MAGIC %pip install --upgrade transformers datasets accelerate peft trl sentencepiece huggingface_hub mlflow
+# MAGIC
+# MAGIC dbutils.library.restartPython()
 
 # COMMAND ----------
 
@@ -45,28 +58,6 @@ else:
     print("❌ GPUが利用できません")
     print("このNotebookを実行するにはGPU環境が必要です")
     raise RuntimeError("GPU not available")
-
-# COMMAND ----------
-
-# MAGIC %md
-# MAGIC ## セットアップ
-
-# COMMAND ----------
-
-# DBTITLE 1,必要なライブラリのインストール
-# MAGIC %pip install --upgrade transformers datasets accelerate peft trl bitsandbytes sentencepiece hf_transfer
-# MAGIC
-# MAGIC dbutils.library.restartPython()
-
-# COMMAND ----------
-
-import os
-
-# H100 を 1枚だけ見せる（ここでは GPU0）
-os.environ["CUDA_VISIBLE_DEVICES"] = "0"
-
-# ついでに OOM 時の断片化対策も入れておく
-os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 
 # COMMAND ----------
 
@@ -180,8 +171,18 @@ print(dataset[0]['messages'])
 # COMMAND ----------
 
 # DBTITLE 1,Train/Testスプリット
-# 80%を訓練用、20%をテスト用に分割
+# 80%を訓練用、20%をテスト用に分割（Exercise 6 と同じ seed を使う）
 dataset = dataset.train_test_split(test_size=0.2, seed=42)
+
+# 授業時間内に終わるよう、既定では一部だけを使う
+# 全件（約1.2万件）で学習する場合は None にする（A10 で 1エポック約10分が目安）
+TRAIN_SAMPLES = 3000
+EVAL_SAMPLES = 200
+
+if TRAIN_SAMPLES:
+    dataset['train'] = dataset['train'].shuffle(seed=42).select(range(TRAIN_SAMPLES))
+if EVAL_SAMPLES:
+    dataset['test'] = dataset['test'].select(range(EVAL_SAMPLES))
 
 print("【データセット分割】")
 print(f"訓練サンプル数: {len(dataset['train']):,}")
@@ -195,10 +196,12 @@ print(f"テストサンプル数: {len(dataset['test']):,}")
 # COMMAND ----------
 
 # DBTITLE 1,モデルとトークナイザーのロード
-from transformers import AutoTokenizer, AutoModelForCausalLM, BitsAndBytesConfig
+from transformers import AutoTokenizer, AutoModelForCausalLM
 import torch
+from transformers.utils import logging as hf_logging
 
-import os
+# 生成のたびに出る max_length の注意書きなど、細かい警告を表示しない
+hf_logging.set_verbosity_error()
 
 model_id = "unsloth/gemma-3-270m-it"
 
@@ -212,22 +215,12 @@ tokenizer = AutoTokenizer.from_pretrained(model_id)
 if tokenizer.pad_token is None:
     tokenizer.pad_token = tokenizer.eos_token
 
-# 4-bit量子化設定（メモリ削減）
-bnb_config = BitsAndBytesConfig(
-    load_in_4bit=True,
-    bnb_4bit_quant_type="nf4",
-    bnb_4bit_compute_dtype=torch.bfloat16,
-    bnb_4bit_use_double_quant=True,
-)
-
-# モデルのロード（4-bit量子化）
+# モデルのロード（BF16）
 model = AutoModelForCausalLM.from_pretrained(
     model_id,
-    quantization_config=bnb_config,
-    # device_map="auto",
     dtype=torch.bfloat16,
+    device_map="cuda",
 )
-model.to("cuda")  # ← ここ足してもいいです
 
 print(f"✅ モデルロード完了")
 print(f"パラメータ数: {model.num_parameters():,}")
@@ -239,13 +232,11 @@ print(f"GPUメモリ使用量: {allocated:.2f} GB")
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ### 💡 4-bit量子化の効果
+# MAGIC ### 💡 量子化（QLoRA）を使わない理由
 # MAGIC
-# MAGIC - **通常（FP16）**: 約540MB
-# MAGIC - **4-bit量子化**: 約135MB
-# MAGIC - **メモリ削減率**: 約75%
-# MAGIC
-# MAGIC これにより、小規模GPUでも大規模モデルのファインチューニングが可能になります。
+# MAGIC - 270M のモデルは BF16 でも約540MB で、A10（24GB）に余裕で載ります
+# MAGIC - 7B 以上のモデルを小さな GPU で学習するときは、4bit 量子化と LoRA を組み合わせる **QLoRA** がよく使われます
+# MAGIC - QLoRA には `bitsandbytes` が必要です（AI v6 には入っていないので `%pip install bitsandbytes` で追加します）
 
 # COMMAND ----------
 
@@ -255,16 +246,13 @@ print(f"GPUメモリ使用量: {allocated:.2f} GB")
 # COMMAND ----------
 
 # DBTITLE 1,LoRA設定の定義
-from peft import LoraConfig, TaskType, prepare_model_for_kbit_training
-
-# モデルを量子化トレーニング用に準備
-model = prepare_model_for_kbit_training(model)
+from peft import LoraConfig, TaskType
 
 # LoRA設定
 lora_config = LoraConfig(
     r=16,                                    # LoRAのランク（低ランク行列の次元）
     lora_alpha=32,                          # スケーリングファクター
-    target_modules=["q_proj", "v_proj"],   # LoRAを適用するモジュール
+    target_modules="all-linear",           # すべての線形層にLoRAを適用
     lora_dropout=0.05,                      # ドロップアウト率
     bias="none",                            # バイアスの扱い
     task_type=TaskType.CAUSAL_LM           # タスクタイプ
@@ -286,12 +274,12 @@ print(f"タスクタイプ: {lora_config.task_type}")
 # MAGIC |----------|------|--------|
 # MAGIC | **r** | LoRAランク（低ランク行列の次元） | 8-32（小さいほど効率的、大きいほど表現力が高い） |
 # MAGIC | **lora_alpha** | スケーリングファクター | 通常は`r`の2倍 |
-# MAGIC | **target_modules** | LoRAを適用する層 | Attention層（q_proj, v_proj）が一般的 |
+# MAGIC | **target_modules** | LoRAを適用する層 | `"all-linear"`（Attention と MLP のすべての線形層）。少ない学習量でも効果が出やすい |
 # MAGIC | **lora_dropout** | 過学習防止 | 0.05-0.1 |
 # MAGIC
 # MAGIC **訓練可能パラメータの削減**:
 # MAGIC - 全パラメータファインチューニング: 270M（100%）
-# MAGIC - LoRA（r=16）: 約0.5-1M（0.2-0.4%）
+# MAGIC - LoRA（r=16, all-linear）: 約3.8M（約1.4%）
 
 # COMMAND ----------
 
@@ -304,6 +292,7 @@ print(f"タスクタイプ: {lora_config.task_type}")
 def test_model(model, tokenizer, test_prompts):
     """モデルをテストする関数"""
     print("【ファインチューニング前の性能】\n")
+    model.eval()
     
     for i, prompt in enumerate(test_prompts, 1):
         messages = [{"role": "user", "content": prompt}]
@@ -351,32 +340,34 @@ test_model(model, tokenizer, test_prompts)
 # COMMAND ----------
 
 # DBTITLE 1,トレーニング引数の設定
-from transformers import TrainingArguments
+from trl import SFTConfig
 
-# 出力ディレクトリの設定
+# 出力ディレクトリの設定（途中のチェックポイント置き場）
 output_dir = "/tmp/gemma-3-270m-finetuned"
 
-training_args = TrainingArguments(
+# 学習の最初の約10%のステップで学習率を徐々に上げる（ウォームアップ）
+import math
+NUM_EPOCHS = 1
+BATCH_SIZE = 8
+total_steps = math.ceil(len(dataset['train']) / BATCH_SIZE) * NUM_EPOCHS
+warmup_steps = int(total_steps * 0.1)
+
+# SFTConfig は TrainingArguments を拡張したもの。SFT 固有の設定も一緒に書ける
+training_args = SFTConfig(
     output_dir=output_dir,
-    num_train_epochs=2,                    # エポック数
-    per_device_train_batch_size=4,        # バッチサイズ
-    gradient_accumulation_steps=1,         # 勾配累積ステップ（実効バッチサイズ=16）
+    num_train_epochs=NUM_EPOCHS,           # エポック数
+    per_device_train_batch_size=BATCH_SIZE,  # バッチサイズ
+    gradient_accumulation_steps=1,         # 勾配累積ステップ
     learning_rate=2e-4,                    # 学習率
     lr_scheduler_type="cosine",            # 学習率スケジューラー
-    warmup_ratio=0.1,                      # ウォームアップ比率
-    logging_steps=10,                      # ログ出力頻度
-    save_strategy="epoch",                 # 保存戦略
+    warmup_steps=warmup_steps,             # ウォームアップのステップ数
+    logging_steps=20,                      # ログ出力頻度
+    save_strategy="no",                    # 途中保存はしない（最後にアダプターだけ保存）
     eval_strategy="epoch",                 # 評価戦略
     bf16=True,                             # BFloat16精度
-    fp16=False,                            # FP16精度
-    gradient_checkpointing=True,           # 勾配チェックポイント（メモリ削減）
-    remove_unused_columns=False,           # 未使用列を削除しない
-    report_to="mlflow",                      # レポート先（MLflow）
-    
-    # 追加する重要な設定
-    # dataloader_num_workers=4,        # データローディングの並列化
-    # dataloader_pin_memory=True,       # GPU転送の高速化
-    # ddp_find_unused_parameters=False, # DDP最適化
+    max_length=512,                        # 最大シーケンス長
+    packing=False,                         # パッキング無効
+    report_to="mlflow",                    # レポート先（MLflow）
 )
 
 print("【トレーニング設定】")
@@ -393,27 +384,13 @@ print(f"出力ディレクトリ: {output_dir}")
 # MAGIC ### 💡 トレーニングパラメータの調整
 # MAGIC
 # MAGIC **メモリ不足エラーが発生した場合**:
-# MAGIC 1. `per_device_train_batch_size`を2に減らす
-# MAGIC 2. `gradient_accumulation_steps`を8に増やす（実効バッチサイズ維持）
-# MAGIC 3. `gradient_checkpointing=True`を有効にする（既に有効）
+# MAGIC 1. `BATCH_SIZE`を4に減らす
+# MAGIC 2. `gradient_accumulation_steps`を2に増やす（実効バッチサイズ維持）
+# MAGIC 3. `gradient_checkpointing=True`を追加する（計算は遅くなるがメモリが減る）
 # MAGIC
-# MAGIC **トレーニング時間を短縮したい場合**:
-# MAGIC 1. `num_train_epochs`を1-2に減らす
-# MAGIC 2. データセットをサブサンプリング（次のセルで実装）
-
-# COMMAND ----------
-
-# DBTITLE 1,（オプション）データセットのサブサンプリング
-# 高速テスト用に、データセットの一部のみを使用する場合
-USE_SUBSET = False  # Trueにすると10%のみ使用
-
-if USE_SUBSET:
-    dataset['train'] = dataset['train'].select(range(int(len(dataset['train']) * 0.1)))
-    dataset['test'] = dataset['test'].select(range(int(len(dataset['test']) * 0.1)))
-    print(f"【サブセット使用】")
-    print(f"訓練サンプル数: {len(dataset['train']):,}")
-    print(f"テストサンプル数: {len(dataset['test']):,}")
-
+# MAGIC **もっとしっかり学習させたい場合**:
+# MAGIC 1. Step 2 の `TRAIN_SAMPLES` を増やす（`None` で全件）
+# MAGIC 2. `NUM_EPOCHS`を2に増やす
 # COMMAND ----------
 
 # MAGIC %md
@@ -422,19 +399,12 @@ if USE_SUBSET:
 # COMMAND ----------
 
 # DBTITLE 1,SFTTrainerの作成と実行
-from trl import SFTTrainer, SFTConfig
+from trl import SFTTrainer
 
-# SFT（Supervised Fine-Tuning）設定
-sft_config = SFTConfig(
-    **training_args.to_dict(),
-    max_length=1024,                   # 最大シーケンス長
-    packing=False,                         # パッキング無効
-)
-
-# SFTTrainerの作成
+# SFTTrainerの作成（peft_config を渡すと LoRA 付きのモデルに自動で変換される）
 trainer = SFTTrainer(
     model=model,
-    args=sft_config,
+    args=training_args,
     train_dataset=dataset['train'],
     eval_dataset=dataset['test'],
     processing_class=tokenizer,
@@ -442,8 +412,9 @@ trainer = SFTTrainer(
 )
 
 print("✅ SFTTrainer作成完了")
+trainer.model.print_trainable_parameters()
 print("\n【トレーニング開始】")
-print("このプロセスには10-30分かかります...\n")
+print("既定の設定（3,000件・1エポック）なら数分で終わります...\n")
 
 # トレーニング実行
 trainer.train()
@@ -468,7 +439,7 @@ print("\n✅ トレーニング完了！")
 # MAGIC ## Step 7.5: MLflow へのロギング確認
 # MAGIC
 # MAGIC - 直近の MLflow run ID を取得して表示します。
-# MAGIC - Databricks の「Experiments」タブからこの run を開くと、`loss` の推移グラフを確認できます。
+# MAGIC - 左メニューの「エクスペリメント」からこの run を開くと、`loss` の推移グラフを確認できます。
 
 # COMMAND ----------
 
@@ -482,8 +453,8 @@ if last_run is not None:
     print(f"Experiment ID : {last_run.info.experiment_id}")
 else:
     print("⚠️ MLflow のアクティブな run が見つかりませんでした。")
-    print("- `TrainingArguments(report_to='mlflow')` が設定されているか")
-    print("- ランタイムを再起動した場合は Step 5〜6 を再実行したか")
+    print("- `SFTConfig(report_to='mlflow')` が設定されているか")
+    print("- ランタイムを再起動した場合は Step 6〜7 を再実行したか")
     print("を確認してください。")
 
 # COMMAND ----------
@@ -495,6 +466,10 @@ else:
 
 # DBTITLE 1,ファインチューニング後のテスト
 print("【ファインチューニング後の性能】\n")
+
+# 学習後のモデル（ベースモデル + LoRA）を使う
+model = trainer.model
+model.eval()
 
 for i, prompt in enumerate(test_prompts, 1):
     messages = [{"role": "user", "content": prompt}]
@@ -529,8 +504,8 @@ for i, prompt in enumerate(test_prompts, 1):
 # MAGIC ### 🎯 期待される結果
 # MAGIC
 # MAGIC ファインチューニング後、モデルは以下の特徴を示すはずです：
-# MAGIC - **語尾が「ござる」口調**になる
-# MAGIC - より詳細で構造化された回答
+# MAGIC - 回答が「我、りんえもんは思う。」で始まり、文末が「〜でござる」、最後が「知らんけど。」になる（データセットの口調）
+# MAGIC - 学習量が少ないため、回答の中身の正確さはあまり変わりません（270M のモデルの限界でもあります）
 # MAGIC - データセットのスタイルに適応した表現
 
 # COMMAND ----------
@@ -584,6 +559,7 @@ for _ in range(3):
 
 # DBTITLE 1,ファインチューニング済みモデルの保存
 # LoRAアダプターのみを保存（元のモデル重みは保存不要）
+# 相対パスなので、このノートブックと同じフォルダに保存される（Exercise 6 で使う）
 adapter_save_dir = "gemma-3-270m-lora-adapters"
 
 trainer.model.save_pretrained(adapter_save_dir)
@@ -606,8 +582,8 @@ for file in os.listdir(adapter_save_dir):
 # MAGIC ### 💡 LoRA保存の利点
 # MAGIC
 # MAGIC - **元のモデル（270M）**: 約540MB
-# MAGIC - **LoRAアダプターのみ**: 約5-10MB
-# MAGIC - **削減率**: 約98%
+# MAGIC - **LoRAアダプターのみ**: 約15MB
+# MAGIC - **削減率**: 約97%
 # MAGIC
 # MAGIC 推論時は、ベースモデル + LoRAアダプターをロードするだけで使用可能
 
@@ -627,8 +603,8 @@ print("【保存したLoRAモデルのロード】")
 # LoRAアダプターを含むモデルをロード
 inference_model = AutoPeftModelForCausalLM.from_pretrained(
     adapter_save_dir,
-    device_map="auto",
-    torch_dtype=torch.bfloat16,
+    device_map="cuda",
+    dtype=torch.bfloat16,
 )
 
 inference_tokenizer = AutoTokenizer.from_pretrained(adapter_save_dir)
@@ -675,10 +651,9 @@ print(f"回答: {response}")
 # MAGIC    - 訓練パラメータを99%以上削減
 # MAGIC    - 元のモデル重みは凍結
 # MAGIC
-# MAGIC 2. **4-bit量子化**
-# MAGIC    - メモリ使用量を75%削減
-# MAGIC    - 小規模GPUでのトレーニングを可能に
-# MAGIC    - BitsAndBytesConfigによる設定
+# MAGIC 2. **量子化（QLoRA）との関係**
+# MAGIC    - 小さいモデルは BF16 のままで十分
+# MAGIC    - 大きいモデルを小さな GPU で学習するときに 4bit 量子化を組み合わせる
 # MAGIC
 # MAGIC 3. **Supervised Fine-Tuning (SFT)**
 # MAGIC    - TRLのSFTTrainerによる簡潔な実装
@@ -692,7 +667,7 @@ print(f"回答: {response}")
 # MAGIC
 # MAGIC ### モデル管理
 # MAGIC 5. **効率的な保存とロード**
-# MAGIC    - LoRAアダプターのみを保存（約5-10MB）
+# MAGIC    - LoRAアダプターのみを保存（約15MB）
 # MAGIC    - AutoPeftModelForCausalLMによるロード
 # MAGIC    - 本番環境への容易なデプロイ
 
@@ -705,9 +680,8 @@ print(f"回答: {response}")
 # MAGIC |------|-----|-----|
 # MAGIC | **語尾** | 通常の日本語 | 「ござる」口調 |
 # MAGIC | **回答スタイル** | 汎用的 | データセットに適応 |
-# MAGIC | **詳細度** | 簡潔 | より詳細 |
-# MAGIC | **パラメータ** | 270M | 270M + 0.5M（LoRA） |
-# MAGIC | **メモリ** | 540MB | 545MB |
+# MAGIC | **パラメータ** | 270M | 270M + 約3.8M（LoRA） |
+# MAGIC | **メモリ** | 約540MB | 約555MB |
 
 # COMMAND ----------
 
@@ -725,9 +699,8 @@ print(f"回答: {response}")
 # MAGIC    - 学習率とエポック数の調整
 # MAGIC    - target_modulesの拡張
 # MAGIC
-# MAGIC 3. **評価指標の実装**
-# MAGIC    - ROUGE、BLEU、BERTScoreでの自動評価
-# MAGIC    - 人間評価との相関分析
+# MAGIC 3. **評価**
+# MAGIC    - Exercise 6 で、MLflow を使ってファインチューニング前後を比べる
 # MAGIC
 # MAGIC 4. **Databricks Model Servingへのデプロイ**
 # MAGIC    - ファインチューニング済みモデルのAPIエンドポイント化
@@ -749,5 +722,4 @@ print(f"回答: {response}")
 # MAGIC - 独自データでのスタイル・ドメイン適応を実現
 # MAGIC - 実務で使える効率的なモデル管理手法を習得
 # MAGIC
-# MAGIC 次回のAIエージェント講義では、このファインチューニング済みモデルを
-# MAGIC **エージェントシステムのコンポーネント**として活用します！
+# MAGIC 次の Exercise 6 では、ここで作ったモデルを MLflow で評価します。

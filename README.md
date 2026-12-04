@@ -1,564 +1,110 @@
-# 大規模言語モデル（LLM）講義 - Databricks ハンズオン
-
-大学などの講義（90分）で使用する、Databricks環境での大規模言語モデル（LLM）の実践的なハンズオン教材です。Foundation Model APIからオープンソースモデルのファインチューニング、MLflowによる評価・管理まで、LLMの基礎から本番運用まで体系的に学習できます。
-
-## 📚 概要
-
-本教材は、以下のトピックをカバーする6つのExerciseで構成されています：
-
-1. **Exercise 1**: Chat Completion APIの基本
-2. **Exercise 2**: Structured Outputsによるデータ抽出
-3. **Exercise 3**: Function Callingの基礎
-4. **Exercise 4**: HuggingFaceモデルのローカル実行
-5. **Exercise 5**: LoRAファインチューニング
-6. **Exercise 6**: MLflowによるモデル評価と実験管理 ⭐ **NEW**
-
-## 🎯 学習目標
-
-- Databricks Foundation Model APIの使用方法を習得
-- Structured OutputsとFunction Callingの実装
-- オープンソースモデル（Gemma 3 270M）の活用
-- LoRAを使ったパラメータ効率的なファインチューニング
-- **MLflowによる実験トラッキングとモデル管理** ⭐ **NEW**
-- **LLM評価指標とベストプラクティス** ⭐ **NEW**
-- **Model Registryを使った本番デプロイ** ⭐ **NEW**
-- 実務で使えるLLMアプリケーション開発スキルの獲得
-
-## 📋 前提条件
-
-### 必須
-- Databricks環境へのアクセス（Free Edition以上）
-- Python基礎知識
-- 機械学習の基本的な理解
-
-### 推奨
-- GPU対応クラスタ（Exercise 5, 6で使用）
-- MLflowの基礎知識（Exercise 6）
-
-## 🚀 セットアップ
-
-### 1. Databricks環境の準備
-
-**Databricks Free Edition**
-```
-1. https://www.databricks.com/try-databricks にアクセス
-2. アカウントを作成
-3. Notebookを新規作成
-```
-
-### 2. 必要なライブラリのインストール
-
-各ExerciseのNotebook冒頭で以下が自動実行されます：
-
-```
-# Exercise 1-3
-%pip install --upgrade databricks-sdk openai pydantic
-
-# Exercise 4-5
-%pip install --upgrade transformers datasets accelerate peft trl bitsandbytes sentencepiece
-
-# Exercise 6
-%pip install --upgrade transformers datasets evaluate rouge-score bert-score sacrebleu nltk peft torch mlflow
-```
-
-### 3. HuggingFace Tokenの設定（Exercise 4-6）
-
-Gemma 3モデルを使用するには、HuggingFaceのトークンが必要です：
-
-1. [HuggingFace](https://huggingface.co/)でアカウント作成
-2. [Gemma 3 270M-IT](https://huggingface.co/google/gemma-3-270m-it)のライセンスに同意
-3. [Tokensページ](https://huggingface.co/settings/tokens)でRead権限のトークンを生成
-4. Notebookで認証:
-```
-from huggingface_hub import login
-login(token="your_token_here")
-```
-
-## 📖 Exercise概要
-
-### Exercise 1: Chat Completion APIの基本（8分）
-
-**目的**: Databricks Foundation Model APIの基本的な使い方を理解する
-
-**内容**:
-- WorkspaceClientの初期化
-- シンプルな質問応答
-- システムプロンプトの効果
-- Temperatureパラメータの調整
-- マルチターン会話の実装
-- トークン使用量の監視
-
-**使用モデル**: `databricks-meta-llama-3-3-70b-instruct`
-
-**主な学習ポイント**:
-```
-from databricks.sdk import WorkspaceClient
-
-w = WorkspaceClient()
-client = w.serving_endpoints.get_open_ai_client()
-
-response = client.chat.completions.create(
-    model="databricks-meta-llama-3-3-70b-instruct",
-    messages=[
-        {"role": "user", "content": "機械学習とは何ですか？"}
-    ],
-    max_tokens=256,
-    temperature=0.7
-)
-```
-
-### Exercise 2: Structured Outputsによるデータ抽出（12分 + おまけ5分）
-
-**目的**: 非構造化テキストから構造化データを抽出する実践的スキルを習得
-
-**内容**:
-- Pydanticによるスキーマ定義
-- JSON Schemaを使った構造化出力
-- 顧客レビューの自動分析
-- DataFrameへの変換とビジネス分析
-- バリデーションと品質管理
-- **おまけ**: Databricksバッチ推論（ai_query、Pandas UDF、Streaming）
-
-**ビジネスユースケース**: Eコマース顧客レビュー分析
-
-**主な学習ポイント**:
-```
-from pydantic import BaseModel, Field
-from typing import Literal
-
-class ReviewAnalysis(BaseModel):
-    product_name: str = Field(description="製品名")
-    rating: int = Field(description="評価（1-5の整数）")
-    sentiment: Literal["positive", "negative", "neutral"]
-
-response = client.chat.completions.create(
-    model="databricks-meta-llama-3-3-70b-instruct",
-    messages=[...],
-    response_format={
-        "type": "json_schema",
-        "json_schema": {
-            "name": "review_analysis",
-            "schema": ReviewAnalysis.model_json_schema(),
-            "strict": True
-        }
-    }
-)
-```
-
-### Exercise 3: Function Callingの基礎（10分）
-
-**目的**: LLMが外部ツールを呼び出す仕組みを理解し、AIエージェントの基盤を構築
-
-**内容**:
-- ツール定義（天気情報、在庫確認、配送料金計算）
-- マルチターン会話でのツール実行フロー
-- 複数ツールからの自動選択
-- tool_choiceパラメータの制御
-- 次回のAIエージェント講義への橋渡し
-
-**ビジネスユースケース**: カスタマーサポートボット
-
-**主な学習ポイント**:
-```
-tools = [
-    {
-        "type": "function",
-        "function": {
-            "name": "get_current_weather",
-            "description": "指定された都市の現在の天気情報を取得します",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "location": {"type": "string"},
-                    "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}
-                },
-                "required": ["location"]
-            }
-        }
-    }
-]
-
-response = client.chat.completions.create(
-    model="databricks-meta-llama-3-3-70b-instruct",
-    messages=[{"role": "user", "content": "東京の天気を教えて"}],
-    tools=tools,
-    tool_choice="auto"
-)
-```
-
-### Exercise 4: HuggingFaceモデルのローカル実行（15分）
-
-**目的**: Foundation Model API以外の選択肢として、オープンソースモデルを直接使用
-
-**内容**:
-- HuggingFace Hubからのモデルダウンロード
-- `apply_chat_template`を使った正しいチャット形式
-- Pipeline APIとlow-level APIの使い分け
-- マルチターン会話の実装
-- 様々なタスク（質問応答、要約、分類）での評価
-- パフォーマンス測定とメモリ管理
-- バッチ推論
-
-**使用モデル**: [google/gemma-3-270m-it](https://huggingface.co/google/gemma-3-270m-it)
-
-**主な学習ポイント**:
-```
-from transformers import AutoTokenizer, AutoModelForCausalLM, pipeline
-
-# 方法1: Low-level API
-tokenizer = AutoTokenizer.from_pretrained("google/gemma-3-270m-it")
-model = AutoModelForCausalLM.from_pretrained(
-    "google/gemma-3-270m-it",
-    torch_dtype=torch.bfloat16,
-    device_map="auto"
-)
-
-messages = [{"role": "user", "content": "自己紹介してください"}]
-inputs = tokenizer.apply_chat_template(
-    messages,
-    add_generation_prompt=True,
-    tokenize=True,
-    return_dict=True,
-    return_tensors="pt"
-).to(model.device)
-
-outputs = model.generate(**inputs, max_new_tokens=100)
-
-# 方法2: Pipeline API
-pipe = pipeline("text-generation", model="google/gemma-3-270m-it")
-result = pipe(messages)
-```
-
-### Exercise 5: LoRAファインチューニング（20分 + トレーニング15-30分）
-
-**目的**: LoRAを使った効率的なファインチューニングを実践
-
-**内容**:
-- データセットの準備とチャット形式への変換
-- 4-bit量子化によるメモリ削減
-- LoRA設定とPEFTライブラリの使用
-- SFTTrainerによるファインチューニング
-- ファインチューニング前後の性能比較
-- モデルの保存とロード
-
-**使用データセット**: [bbz662bbz/databricks-dolly-15k-ja-gozarinnemon](https://huggingface.co/datasets/bbz662bbz/databricks-dolly-15k-ja-gozarinnemon)
-- Databricks Dolly 15kの日本語訳版
-- 回答の語尾が「ござる」口調（効果が視覚的に確認しやすい）
-
-**主な学習ポイント**:
-```
-from peft import LoraConfig, prepare_model_for_kbit_training
-from trl import SFTTrainer, SFTConfig
-
-# LoRA設定
-lora_config = LoraConfig(
-    r=16,
-    lora_alpha=32,
-    target_modules=["q_proj", "v_proj"],
-    lora_dropout=0.05,
-    task_type="CAUSAL_LM"
-)
-
-# トレーニング
-trainer = SFTTrainer(
-    model=model,
-    args=sft_config,
-    train_dataset=dataset['train'],
-    eval_dataset=dataset['test'],
-    tokenizer=tokenizer,
-    peft_config=lora_config
-)
-
-trainer.train()
-```
-
-**パラメータ効率**:
-- 全パラメータファインチューニング: 270M（100%）
-- LoRA（r=16）: 約0.5M（0.2%）
-- **削減率**: 99.8%
-
-### Exercise 6: MLflowによるモデル評価と実験管理（20分）⭐ **NEW**
-
-**目的**: MLflowを使った実験トラッキング、モデル評価、本番デプロイを学ぶ
-
-**内容**:
-- MLflowによる実験の自動トラッキング
-- 評価指標（BLEU、ROUGE、BERTScore）の記録
-- MLflow Datasetsによるデータ管理
-- カスタム評価指標の定義
-- LLM-as-a-Judgeの実装とトラッキング
-- Model Registryへの登録とステージング
-- Model Servingへのデプロイ（デモ）
-- 総合評価レポートの自動生成
-
-**Databricks特有の機能**:
-- MLflow UIでの実験比較
-- Unity Catalogとの統合
-- Lakehouse Monitoringへの接続
-
-**主な学習ポイント**:
-```
-import mlflow
-import mlflow.transformers
-
-# MLflow実験の設定
-mlflow.set_experiment("/Users/your-name/llm-evaluation")
-
-# 評価実行とトラッキング
-with mlflow.start_run(run_name="finetuned-model-eval") as run:
-    # データセットをログ
-    mlflow.log_input(dataset_source, context="evaluation")
-    
-    # パラメータをログ
-    mlflow.log_param("model_name", model_id)
-    mlflow.log_param("num_parameters", model.num_parameters())
-    
-    # メトリクスをログ
-    mlflow.log_metric("bleu_score", bleu_result['score'])
-    mlflow.log_metric("rouge1_score", rouge_result['rouge1'])
-    mlflow.log_metric("bertscore_f1", f1_score)
-    
-    # モデルを登録
-    mlflow.transformers.log_model(
-        transformers_model={"model": model, "tokenizer": tokenizer},
-        artifact_path="model",
-        registered_model_name="gemma-3-270m-finetuned"
-    )
-```
-
-**評価指標**:
-1. **自動評価**
-   - BLEU: n-gramベースの精度測定
-   - ROUGE: 再現率ベースの要約評価
-   - BERTScore: 意味的類似度の測定
-
-2. **カスタム評価**
-   - スタイル一貫性（ござる口調使用率）
-   - 応答長の分析
-   - 推論速度の測定
-
-3. **LLM-as-a-Judge**
-   - 強力なLLMによる品質評価
-   - 人間の判断により近い評価
-   - 説明可能性の高い評価
-
-**Model Registryとデプロイ**:
-```
-from mlflow.tracking import MlflowClient
-
-client = MlflowClient()
-
-# モデルをStagingに昇格
-client.transition_model_version_stage(
-    name="gemma-3-270m-finetuned",
-    version="1",
-    stage="Staging"
-)
-
-# 性能基準を満たせばProductionに昇格
-if meets_production_criteria:
-    client.transition_model_version_stage(
-        name="gemma-3-270m-finetuned",
-        version="1",
-        stage="Production"
-    )
-```
-
-## 💡 推奨学習順序
-
-### 講義内（90分）
-1. **Exercise 1 → 2 → 3**: Foundation Model APIの基礎から応用（30分）
-2. **Exercise 4**: オープンソースモデルの理解（15分）
-3. **Exercise 5**: ファインチューニング実行（演習として開始）
-
-### 講義後の発展学習
-4. **Exercise 5**: ファインチューニング完了の確認
-5. **Exercise 6**: MLflowによる評価と本番デプロイ（重要）⭐
-
-## 🏗️ アーキテクチャ概要
-
-```
-┌───────────────────────────────────────────────────────────────┐
-│                   Databricks Workspace                        │
-│                                                               │
-│  ┌──────────────────┐   ┌─────────────────────┐             │
-│  │ Foundation Model │   │ HuggingFace Models  │             │
-│  │ API              │   │ (Gemma 3 270M)      │             │
-│  │ - Llama 3.3 70B  │   │ - Direct inference  │             │
-│  │ - Gemini         │   │ - LoRA fine-tuning  │             │
-│  │ - Qwen           │   └─────────────────────┘             │
-│  └──────────────────┘                                         │
-│         ↓                        ↓                            │
-│  ┌──────────────────────────────────────────────┐            │
-│  │ Applications                                  │            │
-│  │ - Structured Output (Review Analysis)        │            │
-│  │ - Function Calling (Customer Support)        │            │
-│  │ - Custom Domain (Fine-tuned models)          │            │
-│  └──────────────────────────────────────────────┘            │
-│                                                               │
-│  ┌──────────────────────────────────────────────┐            │
-│  │ MLflow (Experiment Management) ⭐ NEW         │            │
-│  │ - Experiment Tracking                         │            │
-│  │ - Model Registry                              │            │
-│  │ - Model Serving                               │            │
-│  └──────────────────────────────────────────────┘            │
-│                                                               │
-│  ┌──────────────────────────────────────────────┐            │
-│  │ Data Processing                               │            │
-│  │ - ai_query() for batch inference             │            │
-│  │ - Pandas UDF for complex logic               │            │
-│  │ - Structured Streaming for real-time         │            │
-│  └──────────────────────────────────────────────┘            │
-└───────────────────────────────────────────────────────────────┘
-```
-
-## 📊 本番事例（Exercise 2で紹介）
-
-1. **UiPath - 企業文書の構造化抽出**
-   - DocPath: 請求書、領収書、税務書類の自動処理
-   - Structured Outputsによる位置情報付き抽出
-   - 自動化率200%向上
-
-2. **Morgan Stanley - 顧客ミーティング議事録の自動構造化**
-   - AI @ Morgan Stanley Debrief
-   - 98%のFinancial Advisorチームが採用
-   - 1ミーティングあたり30分の時間削減
-
-3. **Klarna - カスタマーサポート自動化**
-   - 1億5000万ユーザー、1日250万件の取引処理
-   - 700人分のフルタイムエージェント業務を代替
-   - 平均解決時間を80%削減
-
-## 🛠️ トラブルシューティング
-
-### Exercise 2: "Invalid JSON schema - integer types do not support minimum"
-
-**原因**: Databricks strict モードでは `ge`/`le` 制約がサポートされていない
-
-**解決策**: 
-```
-# ❌ 使用不可
-rating: int = Field(ge=1, le=5)
-
-# ✅ 正しい方法
-rating: int = Field(description="評価（1-5の整数）")
-```
-
-### Exercise 2 バッチ推論: "default auth: cannot configure default credentials"
-
-**原因**: Pandas UDF内でWorkspaceClientが認証できない
-
-**解決策**: ドライバーで認証情報を取得し、ブロードキャスト変数で配布
-```
-w = WorkspaceClient()
-token = w.config.token
-broadcast_token = spark.sparkContext.broadcast(token)
-
-# UDF内で使用
-token = broadcast_token.value
-client = OpenAI(api_key=token, base_url=...)
-```
-
-### Exercise 4-5: GPU not available
-
-**解決策**: 
-1. Serverless GPUを使用（推奨）
-2. GPU対応クラスタ（g4dn.xlarge以上）を起動
-3. Databricks Runtime 14.3 ML以降を選択
-
-### Exercise 5: Out of Memory Error
-
-**解決策**:
-```
-# バッチサイズを削減
-per_device_train_batch_size=2  # 4 → 2
-
-# 勾配累積ステップを増加（実効バッチサイズ維持）
-gradient_accumulation_steps=8  # 4 → 8
-
-# 勾配チェックポイントを有効化（既に有効）
-gradient_checkpointing=True
-```
-
-### Exercise 6: MLflow実験が見つからない ⭐ **NEW**
-
-**原因**: 実験名のパスが正しくない
-
-**解決策**:
-```
-# ユーザー名を動的に取得
-username = dbutils.notebook.entry_point.getDbutils().notebook().getContext().userName().get()
-experiment_name = f"/Users/{username}/llm-evaluation"
-mlflow.set_experiment(experiment_name)
-```
-
-## 📚 参考資料
-
-### 公式ドキュメント
-- [Databricks Foundation Model APIs](https://docs.databricks.com/machine-learning/foundation-model-apis/)
-- [Databricks Structured Outputs](https://docs.databricks.com/machine-learning/model-serving/structured-outputs)
-- [Databricks Function Calling](https://docs.databricks.com/machine-learning/model-serving/function-calling)
-- [MLflow Documentation](https://mlflow.org/docs/latest/index.html) ⭐ **NEW**
-- [MLflow Model Registry](https://mlflow.org/docs/latest/model-registry.html) ⭐ **NEW**
+# 大規模言語モデル（LLM）講義 - Databricks ハンズオン（2026年版）
+
+大学の講義（90分）で使う、Databricks 上で LLM を動かすハンズオン教材です。Foundation Model API の基本から、Structured Output、Function Calling とエージェントループ、オープンモデルのファインチューニング、MLflow による評価までを扱います。
+
+> 2025年版は [`v2025` タグ](../../tree/v2025) から参照できます。
+
+## 構成
+
+| Exercise | 内容 | 実行環境 | 目安 |
+|---|---|---|---|
+| 1 | Chat Completion API の基本、システムプロンプト、Temperature、推論モデルの `reasoning_effort` | サーバーレス（CPU）環境バージョン 6 | 約3分 |
+| 2 | Structured Output による情報抽出、SQL の AI 関数（`ai_query` / `ai_classify` / `ai_extract`）でテーブルを一括処理 | サーバーレス（CPU）環境バージョン 6 | 約2.5分 |
+| 3 | Function Calling、ツールを繰り返し呼ぶエージェントループ | サーバーレス（CPU）環境バージョン 6 | 約3.5分 |
+| 4 | Hugging Face の小型モデル（Gemma 3 270M）を GPU で動かす | AI Runtime（GPU: A10）ベース環境 AI v6 | 約4分 |
+| 5 | LoRA ファインチューニング（「ござる」口調に変える） | AI Runtime（GPU: A10）ベース環境 AI v6 | 約5.5分 |
+| 6 | MLflow でファインチューニング前後のモデルを評価・比較し、Unity Catalog に登録 | AI Runtime（GPU: A10）ベース環境 AI v6 | 約9分 |
+
+目安は 2026年12月4日に Free Edition で上から通しで実行したときの時間です（ライブラリのインストールを含む）。
+
+## 実行環境
+
+### Exercise 1〜3（Free Edition でそのまま動く）
+1. [Databricks Free Edition](https://www.databricks.com/jp/learn/free-edition) に登録する
+2. このリポジトリをワークスペースに取り込む（「ワークスペース」→「作成」→「Git フォルダー」に `https://github.com/hiouchiy/llm-on-databricks` を指定）
+3. ノートブックを開き、コンピュートで **サーバーレス** を選ぶ。右側の「環境」パネルで **環境バージョン 6** を選ぶ
+
+### Exercise 4〜6（GPU が必要）
+- コンピュートで **サーバーレス GPU（AI Runtime）**、アクセラレータ **A10**、ベース環境 **AI v6** を選ぶ
+- Free Edition では、**LinkedIn で本人確認したアカウントだけ** が AI Runtime を使えます。本人確認していない場合は、講義中は講師のデモを見て、あとで各自実行してください
+- Hugging Face のトークンは不要です（`unsloth/gemma-3-270m-it` はライセンス同意なしで取得できます）
+- Exercise 6 は Exercise 5 で保存したアダプターを使います。Exercise 5 を実行していない場合は、リポジトリ同梱の `gemma-3-270m-finetuned/` を使います
+
+## 使用するモデル（Exercise 1〜3）
+
+Free Edition で使えるオープンモデルから、毎回ランダムに1つ選びます。
+
+| エンドポイント | 種類 | Ex1 | Ex2 | Ex3 |
+|---|---|:-:|:-:|:-:|
+| `databricks-gpt-oss-120b` | 推論モデル（MoE） | ✓ | ✓ | ✓ |
+| `databricks-gpt-oss-20b` | 推論モデル（MoE） | ✓ | ✓ | ✓ |
+| `databricks-qwen3-next-80b-a3b-instruct` | 通常モデル（MoE） | ✓ | ✓ | ✓ |
+| `databricks-llama-4-maverick` | 通常モデル（MoE） | ✓ | ✓ | ✓ |
+| `databricks-gemma-3-12b` | 通常モデル | ✓ | ✓ | − |
+
+- `databricks-qwen35-122b-a10b` は思考の量を抑えられず、短い質問でも回答までに時間がかかるため候補から外しています
+- `databricks-gemma-3-12b` はツールの実行結果を返す2往復目（multi-turn tool calls）に対応していないため、Exercise 3 の候補から外しています
+
+## 2025年版からの主な変更
+
+**共通**
+- ライブラリは 2026年12月4日時点の最新版を `%pip install --upgrade` で入れる
+- OpenAI 互換クライアントを、非推奨になった `get_open_ai_client()` から `databricks_openai.DatabricksOpenAI` に変更
+- モデルごとの返り値の違い（gpt-oss / Qwen3.5 の思考ブロック）を吸収する `get_text()` を追加。2025年版のコードは、gpt-oss が選ばれると返り値の形が変わったためエラーになっていた
+
+**Exercise 1**: 推論モデルの `reasoning_effort` を比べるステップと、MLflow トレース（`mlflow.openai.autolog()`）を追加
+**Exercise 2**: `ai_query()` の `responseFormat` による構造化出力、`ai_classify` / `ai_extract` / `ai_analyze_sentiment` を追加。ストリーミングのセルを、何度実行してもやり直せるように修正
+**Exercise 3**: ツールを呼ばなくなるまで繰り返すエージェントループ（ハーネス）を追加。都市名が英語で渡されても動くようにモック関数を修正
+**Exercise 4**: バッチ推論のパディングを左詰めに修正（右詰めのままだと正しく生成できなかった）
+**Exercise 5**: 4bit 量子化をやめて BF16 で学習（270M なら GPU に余裕で載り、AI v6 には bitsandbytes が入っていない）。trl / transformers 5 の API に追従
+**Exercise 6**: ほぼ全面的に書き直し
+- 日本語向けに BLEU / ROUGE を文字単位で計算
+- 独自の LLM-as-a-Judge を MLflow 3 のスコアラー（Correctness / RelevanceToQuery / Guidelines）に置き換え
+- モデル登録を stage から Unity Catalog のエイリアス（`@champion`）に変更
+
+## 検証したバージョン（2026年12月4日）
+
+| 環境 | 主なライブラリ |
+|---|---|
+| サーバーレス 環境バージョン 6（Python 3.12.3） | databricks-openai 0.19.0、openai 2.54.0、databricks-sdk 0.172.0、pydantic 2.14.4、mlflow-skinny 3.18.0 |
+| AI Runtime ベース環境 AI v6（Python 3.12.3、CUDA 13.0） | torch 2.11.0+cu130（同梱）、transformers 5.26.0、accelerate 1.16.0、peft 0.22.0、trl 1.19.0、datasets 5.2.0、mlflow 3.18.0、evaluate 0.4.6、sacrebleu 2.6.0、rouge-score 0.1.2、bert-score 0.3.13、huggingface_hub 2.5.0 |
+
+- openai は最新が 3.x ですが、`databricks-openai` が `openai<3` を要求するため 2.54.0 になります
+- torch は AI v6 に同梱の 2.11.0+cu130 を使います（CUDA のビルドを合わせるためと、授業中に数GBのダウンロードが発生するのを避けるため）
+
+## Free Edition での制約と回避方法
+
+| 症状 | 原因 | 対応 |
+|---|---|---|
+| Exercise 4〜6 で GPU を選べない | Free Edition の AI Runtime は本人確認済みアカウントのみ | LinkedIn で本人確認する。できない場合は講師のデモを見る |
+| Exercise 6 で `mlflow.genai.evaluate` が失敗する | Free Edition の GPU 環境からトレースの保存先に接続できない | ノートブックではスコアラーを直接呼び、結果を `log_metrics` / `log_table` で記録している。`mlflow.genai.evaluate` の書き方は末尾に CPU 用の参考として掲載 |
+| Exercise 6 の Model Serving が作れない | Free Edition では GPU の Serving エンドポイントを作れない | コード例のみ掲載 |
+| 推論モデルの回答が途中で切れる / 空になる | 思考のトークンも `max_tokens` に含まれる | `max_tokens` を大きめにする |
+| 環境バージョン 5 以降で `dbutils.notebook.entry_point` が使えない | Py4J ゲートウェイが無効になった | `WorkspaceClient().current_user.me()` などを使う |
+
+## 参考資料
+
+- [Databricks Foundation Model APIs](https://docs.databricks.com/aws/ja/machine-learning/foundation-model-apis/)
+- [サポートされているモデル](https://docs.databricks.com/aws/en/machine-learning/foundation-model-apis/supported-models)
+- [Structured Outputs](https://docs.databricks.com/aws/ja/machine-learning/model-serving/structured-outputs)
+- [Function Calling](https://docs.databricks.com/aws/ja/machine-learning/model-serving/function-calling)
+- [AI 関数](https://docs.databricks.com/aws/ja/large-language-models/ai-functions)
+- [AI Runtime（サーバーレス GPU）](https://docs.databricks.com/aws/en/machine-learning/ai-runtime/)
+- [Free Edition の制限](https://docs.databricks.com/aws/en/getting-started/free-edition-limitations)
+- [サーバーレス環境バージョン](https://docs.databricks.com/aws/en/release-notes/serverless/environment-version/)
+- [MLflow 3 GenAI の評価](https://mlflow.org/docs/latest/genai/eval-monitor/)
 - [Gemma 3 Model Card](https://huggingface.co/google/gemma-3-270m-it)
-- [Hugging Face Transformers](https://huggingface.co/docs/transformers/)
-- [PEFT Documentation](https://huggingface.co/docs/peft/)
-
-### 技術ブログ・論文
-- [Attention is All You Need (2017)](https://arxiv.org/abs/1706.03762) - Transformerの原論文
+- [Attention is All You Need (2017)](https://arxiv.org/abs/1706.03762)
 - [LoRA: Low-Rank Adaptation](https://arxiv.org/abs/2106.09685)
-- [Databricks: Introducing Structured Outputs](https://www.databricks.com/blog/introducing-structured-outputs-batch-and-agent-workflows)
-- [MLflow: A Platform for Managing the Machine Learning Lifecycle](https://mlflow.org/docs/latest/index.html) ⭐ **NEW**
 
-## 🤝 コントリビューション
+## ライセンス
 
-バグ報告、改善提案、新しいExerciseのアイデアなど、コントリビューションを歓迎します。
+MIT ライセンスです。詳細は [LICENSE](LICENSE) を参照してください。
 
-1. このリポジトリをフォーク
-2. 新しいブランチを作成 (`git checkout -b feature/amazing-exercise`)
-3. 変更をコミット (`git commit -m 'Add amazing exercise'`)
-4. ブランチにプッシュ (`git push origin feature/amazing-exercise`)
-5. Pull Requestを作成
+## 謝辞
 
-## 📝 ライセンス
-
-このプロジェクトはMITライセンスの下で公開されています。詳細は[LICENSE](LICENSE)ファイルを参照してください。
-
-```
-MIT License
-
-Copyright (c) 2025 [Your Name]
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-```
-
-## 🙏 謝辞
-
-本教材は以下のリソースを参考にしています：
-- Databricks公式ドキュメントとサンプルコード
-- Google Gemma 3チームによるモデルとドキュメント
-- HuggingFace TransformersとPEFTライブラリ
-- Databricks Dolly 15k日本語訳（kunishou氏）とgozarinne版（bbz662bbz氏）
-- MLflow開発チームとコミュニティ ⭐ **NEW**
-
----
-
-**Happy Learning! 🚀**
-
-**Powered by Databricks + MLflow** ⭐
+- Databricks 公式ドキュメントとサンプルコード
+- Google Gemma 3 チームによるモデルとドキュメント
+- Hugging Face Transformers / PEFT / TRL
+- Databricks Dolly 15k 日本語訳（kunishou 氏）と gozarinne 版（bbz662bbz 氏）
+- MLflow 開発チームとコミュニティ

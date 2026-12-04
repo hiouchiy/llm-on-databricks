@@ -12,7 +12,23 @@
 # MAGIC - **パラメータ数**: 270M（2.7億）
 # MAGIC - **特徴**: Gemma 3ファミリーの最小モデル、モバイル・エッジデバイス向け
 # MAGIC - **用途**: 質問応答、要約、分類、軽量推論タスク
-# MAGIC - **メモリ**: FP16で約540MB、INT8で約270MB
+# MAGIC - **メモリ**: BF16で約540MB
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## ⚠️ 実行環境（GPU）
+# MAGIC
+# MAGIC このノートブックは GPU で実行します。右上の接続先から次のように選んでください。
+# MAGIC
+# MAGIC 1. **接続先**: サーバーレス GPU（AI Runtime）
+# MAGIC 2. **アクセラレータ**: A10
+# MAGIC 3. **ベース環境**: AI v6（右側の「環境」パネルで選択）
+# MAGIC
+# MAGIC Free Edition で GPU を使えるのは、LinkedIn で本人確認を済ませたアカウントだけです。
+# MAGIC 本人確認をしていない場合は講師のデモを見てください。本人確認をした後で各自実行してもかまいません。
+# MAGIC
+# MAGIC 動作確認済みの環境（2026年12月）: AI v6（Python 3.12 / CUDA 13.0）+ A10
 
 # COMMAND ----------
 
@@ -22,7 +38,7 @@
 # COMMAND ----------
 
 # DBTITLE 1,必要なライブラリのインストール
-# MAGIC %pip install --upgrade transformers accelerate sentencepiece
+# MAGIC %pip install --upgrade transformers accelerate sentencepiece huggingface_hub
 # MAGIC
 # MAGIC dbutils.library.restartPython()
 
@@ -65,6 +81,10 @@ print(f"CUDA available: {torch.cuda.is_available()}")
 # DBTITLE 1,モデルとトークナイザーのロード
 from transformers import AutoTokenizer, AutoModelForCausalLM
 import torch
+from transformers.utils import logging as hf_logging
+
+# 生成のたびに出る max_length の注意書きなど、細かい警告を表示しない
+hf_logging.set_verbosity_error()
 
 import os
 
@@ -82,7 +102,7 @@ device = "cuda" if torch.cuda.is_available() else "cpu"
 
 model = AutoModelForCausalLM.from_pretrained(
     model_id,
-    torch_dtype=torch.bfloat16 if torch.cuda.is_available() else torch.float32,
+    dtype=torch.bfloat16 if torch.cuda.is_available() else torch.float32,
     device_map="auto"
 )
 
@@ -465,6 +485,10 @@ def batch_chat(messages_list: list, max_new_tokens: int = 100) -> list:
     Returns:
         応答のリスト
     """
+    # 生成モデル（デコーダのみ）のバッチ推論では、パディングを左側に入れる
+    # （右側に入れると、パディングの後ろに続きを生成してしまう）
+    tokenizer.padding_side = "left"
+
     # 各メッセージをテンプレート適用
     batch_inputs = []
     for messages in messages_list:
@@ -475,12 +499,12 @@ def batch_chat(messages_list: list, max_new_tokens: int = 100) -> list:
         )
         batch_inputs.append(formatted)
     
-    # バッチトークン化
+    # バッチトークン化（テンプレートに<bos>が含まれるので、二重に付けない）
     inputs = tokenizer(
         batch_inputs,
         return_tensors="pt",
         padding=True,
-        truncation=True
+        add_special_tokens=False
     ).to(model.device)
     
     # バッチ生成
@@ -494,10 +518,10 @@ def batch_chat(messages_list: list, max_new_tokens: int = 100) -> list:
             pad_token_id=tokenizer.eos_token_id
         )
     
-    # 各出力から入力部分を除いてデコード
+    # 各出力から入力部分を除いてデコード（左パディングなので入力長は全行で同じ）
     responses = []
-    for i, output in enumerate(outputs):
-        input_length = inputs["input_ids"][i].shape[0]
+    input_length = inputs["input_ids"].shape[1]
+    for output in outputs:
         generated_ids = output[input_length:]
         response = tokenizer.decode(generated_ids, skip_special_tokens=True)
         responses.append(response)
@@ -599,5 +623,4 @@ print(f"1プロンプトあたり: {batch_time/len(batch_messages):.4f}秒")
 # MAGIC - マルチターン会話や文脈保持が容易
 # MAGIC - Foundation Model APIとローカルモデルの使い分けを理解
 # MAGIC
-# MAGIC 次回のAIエージェント講義では、このモデルを
-# MAGIC **複数のツールと連携させたエージェントシステム**に統合します！
+# MAGIC 次の Exercise 5 では、このモデルを LoRA でファインチューニングし、口調を変えてみます。

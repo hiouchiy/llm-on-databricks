@@ -6,10 +6,25 @@
 # MAGIC - Databricks Foundation Model APIの基本的な使い方を理解する
 # MAGIC - Chat Completion APIの基本構造を学ぶ
 # MAGIC - システムプロンプトとユーザープロンプトの役割を実験的に理解する
+# MAGIC - 推論モデル（Reasoning Model）の「考える量」を変えて違いを見る
+# MAGIC
+# MAGIC ## 実行環境
+# MAGIC - サーバーレス（CPU）。右側の「環境」パネルで **環境バージョン 6** を選んでください
+# MAGIC - Databricks Free Edition で実行できます
 # MAGIC
 # MAGIC ## 使用するモデル
-# MAGIC - **Meta Llama 4 maverick**: 高性能な会話型モデル
-# MAGIC - Databricks-hosted foundation modelとして提供
+# MAGIC Free Edition で使えるオープンモデルの中から、毎回ランダムに1つ選びます。
+# MAGIC 隣の人と違うモデルが選ばれたら、回答を見比べてみてください。
+# MAGIC
+# MAGIC | エンドポイント名 | 開発元 | 種類 |
+# MAGIC |---|---|---|
+# MAGIC | `databricks-gpt-oss-120b` | OpenAI | 推論モデル（MoE） |
+# MAGIC | `databricks-gpt-oss-20b` | OpenAI | 推論モデル（MoE） |
+# MAGIC | `databricks-qwen3-next-80b-a3b-instruct` | Alibaba | 通常モデル（MoE） |
+# MAGIC | `databricks-llama-4-maverick` | Meta | 通常モデル（MoE） |
+# MAGIC | `databricks-gemma-3-12b` | Google | 通常モデル |
+# MAGIC
+# MAGIC ※ Free Edition には `databricks-qwen35-122b-a10b`（推論モデル）もありますが、思考の量を抑えられず短い質問でも回答までに時間がかかるため、今回の候補からは外しています。
 
 # COMMAND ----------
 
@@ -18,16 +33,51 @@
 
 # COMMAND ----------
 
-# DBTITLE 1,ライブラリのインストールと確認
-# MAGIC %pip install --upgrade databricks-sdk openai
-# MAGIC dbutils.library.restartPython()
+# DBTITLE 1,ライブラリのインストール
+# MAGIC %pip install --upgrade databricks-openai mlflow-skinny
+# MAGIC %restart_python
 
 # COMMAND ----------
 
+# DBTITLE 1,モデルの選択
 import random
-MODEL_NAME = random.choice(["databricks-llama-4-maverick", "databricks-gpt-oss-120b", "databricks-gpt-oss-20b", "databricks-qwen3-next-80b-a3b-instruct", "databricks-gemma-3-12b"])
+
+MODELS = [
+    "databricks-gpt-oss-120b",
+    "databricks-gpt-oss-20b",
+    "databricks-qwen3-next-80b-a3b-instruct",
+    "databricks-llama-4-maverick",
+    "databricks-gemma-3-12b",
+]
+MODEL_NAME = random.choice(MODELS)
+# 特定のモデルを使いたい場合は、次の行のコメントを外して書き換えてください
+# MODEL_NAME = "databricks-gpt-oss-20b"
 
 print(MODEL_NAME + " が選択されました。")
+
+# COMMAND ----------
+
+# DBTITLE 1,回答テキストを取り出す関数
+def get_text(response):
+    """Chat Completion のレスポンスから回答本文だけを取り出す。
+
+    多くのモデルは content に文字列を返すが、推論モデルの一部（Qwen3.5 など）は
+    「思考（reasoning）」と「回答（text）」のブロックをリストで返す。
+    どちらの形でも回答本文だけを返すようにしておく。
+    """
+    content = response.choices[0].message.content
+    if isinstance(content, list):
+        return "".join(block.get("text", "") for block in content if block.get("type") == "text")
+    return content or ""
+
+# COMMAND ----------
+
+# DBTITLE 1,MLflow トレースの有効化
+import mlflow
+
+# OpenAI クライアント経由の呼び出しを自動で記録する。
+# セルの実行結果の下に表示される「トレース」から、LLM に何を送り何が返ったかを確認できる。
+mlflow.openai.autolog()
 
 # COMMAND ----------
 
@@ -38,15 +88,11 @@ print(MODEL_NAME + " が選択されました。")
 
 # COMMAND ----------
 
-# DBTITLE 1,Databricks SDKを使った基本的なクエリ
-from databricks.sdk import WorkspaceClient
-from databricks.sdk.service.serving import ChatMessage, ChatMessageRole
+# DBTITLE 1,OpenAI 互換クライアントで質問する
+from databricks_openai import DatabricksOpenAI
 
-# WorkspaceClientの初期化（Notebook内では自動的に認証される）
-w = WorkspaceClient()
-
-# OpenAI互換クライアントの取得
-openai_client = w.serving_endpoints.get_open_ai_client()
+# OpenAI 互換のクライアント。ノートブック内では認証情報が自動で設定される
+openai_client = DatabricksOpenAI()
 
 # 基本的な質問
 response = openai_client.chat.completions.create(
@@ -57,9 +103,9 @@ response = openai_client.chat.completions.create(
             "content": "機械学習とは何ですか？3文で簡潔に説明してください。"
         }
     ],
-    max_tokens=256,
+    max_tokens=1000,
     temperature=0.7,
-    reasoning_effort="low" # GPT-OSS用。デフォルトはmediumだが、lowに変更。
+    reasoning_effort="low"  # 推論モデル（gpt-oss / Qwen3.5）の思考量。非推論モデルでは無視される
 )
 
 # 結果の表示
@@ -67,19 +113,17 @@ print("=" * 60)
 print("【質問】")
 print("機械学習とは何ですか？3文で簡潔に説明してください。")
 print("\n【LLMの回答】")
-if MODEL_NAME in ["databricks-gpt-oss-20b", "databricks-gpt-oss-120b"]:
-    print(response.choices[0].message.content[-1]["text"])
-else:
-    print(response.choices[0].message.content)
+print(get_text(response))
 print("=" * 60)
 
 # COMMAND ----------
 
 # MAGIC %md
 # MAGIC ### 💡 ポイント
+# MAGIC - セルの下に表示される **トレース** を開くと、送ったメッセージ、返ってきた回答、所要時間、トークン数を確認できます
 # MAGIC - `model`: 使用するモデルのエンドポイント名を指定
 # MAGIC - `messages`: 会話履歴を配列で渡す（OpenAI Chat Completion API互換）
-# MAGIC - `max_tokens`: 生成する最大トークン数
+# MAGIC - `max_tokens`: 生成する最大トークン数。推論モデルでは思考のトークンも含むので、余裕をもって指定する
 # MAGIC - `temperature`: 生成のランダム性（0.0=決定的、1.0=創造的）
 
 # COMMAND ----------
@@ -100,16 +144,13 @@ response_no_system = openai_client.chat.completions.create(
             "content": "過学習について説明してください"
         }
     ],
-    max_tokens=200,
+    max_tokens=1000,
     temperature=0.5,
-    reasoning_effort="low" # GPT-OSS用。デフォルトはmediumだが、lowに変更。
+    reasoning_effort="low"  # 推論モデル（gpt-oss / Qwen3.5）の思考量。非推論モデルでは無視される
 )
 
 print("【システムプロンプトなし】")
-if MODEL_NAME in ["databricks-gpt-oss-20b", "databricks-gpt-oss-120b"]:
-    print(response_no_system.choices[0].message.content[-1]["text"])
-else:
-    print(response_no_system.choices[0].message.content)
+print(get_text(response_no_system))
 print("\n" + "=" * 60 + "\n")
 
 # COMMAND ----------
@@ -127,16 +168,13 @@ response_expert = openai_client.chat.completions.create(
             "content": "過学習について説明してください"
         }
     ],
-    max_tokens=200,
+    max_tokens=1000,
     temperature=0.5,
-    reasoning_effort="low" # GPT-OSS用。デフォルトはmediumだが、lowに変更。
+    reasoning_effort="low"  # 推論モデル（gpt-oss / Qwen3.5）の思考量。非推論モデルでは無視される
 )
 
 print("【システムプロンプト: 専門家モード】")
-if MODEL_NAME in ["databricks-gpt-oss-20b", "databricks-gpt-oss-120b"]:
-    print(response_expert.choices[0].message.content[-1]["text"])
-else:
-    print(response_expert.choices[0].message.content)
+print(get_text(response_expert))
 print("\n" + "=" * 60 + "\n")
 
 # COMMAND ----------
@@ -154,16 +192,13 @@ response_beginner = openai_client.chat.completions.create(
             "content": "過学習について説明してください"
         }
     ],
-    max_tokens=200,
+    max_tokens=1000,
     temperature=0.5,
-    reasoning_effort="low" # GPT-OSS用。デフォルトはmediumだが、lowに変更。
+    reasoning_effort="low"  # 推論モデル（gpt-oss / Qwen3.5）の思考量。非推論モデルでは無視される
 )
 
 print("【システムプロンプト: 初心者向けモード】")
-if MODEL_NAME in ["databricks-gpt-oss-20b", "databricks-gpt-oss-120b"]:
-    print(response_beginner.choices[0].message.content[-1]["text"])
-else:
-    print(response_beginner.choices[0].message.content)
+print(get_text(response_beginner))
 print("\n" + "=" * 60 + "\n")
 
 # COMMAND ----------
@@ -221,21 +256,14 @@ response_naruse = openai_client.chat.completions.create(
             "content": "過学習について説明してください"
         }
     ],
-    max_tokens=200,
+    max_tokens=1000,
     temperature=0.5,
-    reasoning_effort="low" # GPT-OSS用。デフォルトはmediumだが、lowに変更。
+    reasoning_effort="low"  # 推論モデル（gpt-oss / Qwen3.5）の思考量。非推論モデルでは無視される
 )
 
 print("【システムプロンプト: 成瀬モード】")
-if MODEL_NAME in ["databricks-gpt-oss-20b", "databricks-gpt-oss-120b"]:
-    print(response_naruse.choices[0].message.content[-1]["text"])
-else:
-    print(response_naruse.choices[0].message.content)
+print(get_text(response_naruse))
 print("\n" + "=" * 60 + "\n")
-
-# COMMAND ----------
-
-
 
 # COMMAND ----------
 
@@ -267,14 +295,11 @@ for i in range(3):
                 "content": "「機械学習」を一言で表現してください"
             }
         ],
-        max_tokens=50,
+        max_tokens=300,
         temperature=0.0,  # 決定的
-        reasoning_effort="low" # GPT-OSS用。デフォルトはmediumだが、lowに変更。
+        reasoning_effort="low"  # 推論モデル（gpt-oss / Qwen3.5）の思考量。非推論モデルでは無視される
     )
-    if MODEL_NAME in ["databricks-gpt-oss-20b", "databricks-gpt-oss-120b"]:
-        print(f"試行 {i+1}: {response.choices[0].message.content[-1]['text']}")
-    else:
-        print(f"試行 {i+1}: {response.choices[0].message.content}")
+    print(f"試行 {i+1}: {get_text(response)}")
     
 
 # COMMAND ----------
@@ -291,14 +316,11 @@ for i in range(3):
                 "content": "「機械学習」を一言で表現してください"
             }
         ],
-        max_tokens=100,
+        max_tokens=300,
         temperature=1.5,  # 創造的
-        reasoning_effort="low" # GPT-OSS用。デフォルトはmediumだが、lowに変更。
+        reasoning_effort="low"  # 推論モデル（gpt-oss / Qwen3.5）の思考量。非推論モデルでは無視される
     )
-    if MODEL_NAME in ["databricks-gpt-oss-20b", "databricks-gpt-oss-120b"]:
-        print(f"試行 {i+1}: {response.choices[0].message.content[-1]['text']}")
-    else:
-        print(f"試行 {i+1}: {response.choices[0].message.content}")
+    print(f"試行 {i+1}: {get_text(response)}")
 
 # COMMAND ----------
 
@@ -338,16 +360,13 @@ def chat(user_message):
     response = openai_client.chat.completions.create(
         model=MODEL_NAME,
         messages=conversation_history,
-        max_tokens=300,
+        max_tokens=1000,
         temperature=0.7,
-        reasoning_effort="low" # GPT-OSS用。デフォルトはmediumだが、lowに変更。
+        reasoning_effort="low"  # 推論モデル（gpt-oss / Qwen3.5）の思考量。非推論モデルでは無視される
     )
     
     # アシスタントの回答を履歴に追加
-    if MODEL_NAME in ["databricks-gpt-oss-20b", "databricks-gpt-oss-120b"]:
-        assistant_message = response.choices[-1].message.content[-1]['text']
-    else:
-        assistant_message = response.choices[-1].message.content
+    assistant_message = get_text(response)
     conversation_history.append({
         "role": "assistant",
         "content": assistant_message
@@ -389,7 +408,48 @@ print("=" * 60)
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 5: トークン使用量の確認
+# MAGIC ## Step 5: 推論モデルの「考える量」を変える
+# MAGIC
+# MAGIC 推論モデルは、回答の前に内部で考えるステップ（Chain of Thought）を挟みます。
+# MAGIC `reasoning_effort` で考える量を指定でき、量を増やすほど難しい問題に強くなる一方、時間とトークンを多く使います。
+# MAGIC ここでは選ばれたモデルに関係なく、推論モデルの `databricks-gpt-oss-20b` を使います。
+
+# COMMAND ----------
+
+# DBTITLE 1,reasoning_effort を low / high で比べる
+import time
+
+REASONING_MODEL = "databricks-gpt-oss-20b"
+question = "1から100までの整数のうち、3でも5でも割り切れない数はいくつありますか？答えの数だけを最後に書いてください。"
+
+for effort in ["low", "high"]:
+    start = time.time()
+    response = openai_client.chat.completions.create(
+        model=REASONING_MODEL,
+        messages=[{"role": "user", "content": question}],
+        max_tokens=4000,
+        reasoning_effort=effort,
+    )
+    elapsed = time.time() - start
+    message = response.choices[0].message
+    thinking = getattr(message, "reasoning_content", None) or ""
+    print(f"【reasoning_effort = {effort}】 {elapsed:.1f}秒, 出力トークン {response.usage.completion_tokens}")
+    print(f"思考の冒頭: {thinking[:200]}...")
+    print(f"回答: {get_text(response)}")
+    print("-" * 60)
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### 💡 観察ポイント
+# MAGIC - `high` の方が思考が長くなり、出力トークン数と時間が増えます（正解は 53）
+# MAGIC - 思考のトークンも課金対象です。簡単なタスクは `low` や通常モデルで十分なことが多いです
+# MAGIC - 推論モデルを使うときは、思考の分も含めて `max_tokens` を大きめにとります
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Step 6: トークン使用量の確認
 # MAGIC
 # MAGIC 本番運用では、コスト管理のためトークン使用量の監視が重要です。
 
@@ -408,9 +468,9 @@ response_with_usage = openai_client.chat.completions.create(
             "content": "Transformerアーキテクチャの主要な構成要素を箇条書きで教えてください"
         }
     ],
-    max_tokens=300,
+    max_tokens=1000,
     temperature=0.5,
-    reasoning_effort="low" # GPT-OSS用。デフォルトはmediumだが、lowに変更。
+    reasoning_effort="low"  # 推論モデル（gpt-oss / Qwen3.5）の思考量。非推論モデルでは無視される
 )
 
 # トークン使用量の表示
@@ -420,10 +480,7 @@ print(f"入力トークン数: {usage.prompt_tokens}")
 print(f"出力トークン数: {usage.completion_tokens}")
 print(f"合計トークン数: {usage.total_tokens}")
 print("\n【生成された回答】")
-if MODEL_NAME in ["databricks-gpt-oss-20b", "databricks-gpt-oss-120b"]:
-    print(response_with_usage.choices[-1].message.content[-1]['text'])
-else:
-    print(response_with_usage.choices[0].message.content)
+print(get_text(response_with_usage))
 
 # COMMAND ----------
 
@@ -447,7 +504,10 @@ else:
 # MAGIC    - 会話履歴を保持することで文脈を理解した対話が可能
 # MAGIC    - messagesリストの管理方法
 # MAGIC
-# MAGIC 5. **トークン使用量の監視**
+# MAGIC 5. **推論モデルの使い方**
+# MAGIC    - `reasoning_effort` で考える量と、時間・コストのバランスを調整できる
+# MAGIC
+# MAGIC 6. **トークン使用量の監視**
 # MAGIC    - コスト管理とパフォーマンス最適化の基礎
 
 # COMMAND ----------
@@ -461,10 +521,10 @@ else:
 # MAGIC    - 「あなたは詩人です」「あなたはコメディアンです」など
 # MAGIC
 # MAGIC 2. **max_tokensの影響を観察する**
-# MAGIC    - 50, 100, 500と変えて、回答の長さと質の関係を確認
+# MAGIC    - 50, 300, 1000と変えて、回答の長さと質の関係を確認（推論モデルは小さすぎると回答が途中で切れる）
 # MAGIC
 # MAGIC 3. **別のモデルを試す**
-# MAGIC    - `databricks-gemini-2-5-pro`など他のモデルと比較
+# MAGIC    - `MODEL_NAME` を書き換えて、上の表の別のモデルと回答を比べる
 # MAGIC
 # MAGIC 4. **実用的なタスクを設計する**
 # MAGIC    - ビジネスメールの下書き作成
