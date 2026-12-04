@@ -1,65 +1,116 @@
 # Databricks notebook source
 # MAGIC %md
-# MAGIC # Exercise 2: Structured Outputsによるデータ抽出
+# MAGIC # Exercise 2: Structured Output で、文章から情報を取り出す
 # MAGIC
-# MAGIC ## 注意事項
-# MAGIC Databricks Foundation Model APIの`strict: True`モードでは、以下の制約はサポートされていません：
-# MAGIC - 数値の `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`
-# MAGIC - 配列の `minItems`, `maxItems`
-# MAGIC - 文字列の `minLength`, `maxLength`
+# MAGIC ## このノートブックで学ぶこと
+# MAGIC - LLM の回答を、自由な文章ではなく、あらかじめ決めた形（JSON）で受け取る方法（Structured Output）
+# MAGIC - 商品レビューのような自由な文章から、評価の点数や良い点・悪い点を取り出し、集計できる表にする方法
+# MAGIC - SQL の **AI 関数** を使って、テーブルに入った大量のデータをまとめて LLM で処理する方法
 # MAGIC
-# MAGIC これらの制約は**description**に記載し、LLMに自然言語で指示します。
+# MAGIC ## なぜ Structured Output が必要なのか
+# MAGIC LLM はふつう、人が読むための文章で答えます。ところが、その答えをプログラムで使おうとすると困ることがあります。たとえば点数を知りたいときに、「5点です」「星5つ」「満点です」と毎回書き方が違うと、プログラムは点数を取り出せません。
+# MAGIC
+# MAGIC そこで、「`rating` という項目に 1〜5 の整数を入れる」のように回答の形を先に決めておき、LLM にその形で答えさせます。これが **Structured Output**（構造化出力）です。決まった形で返ってくるので、そのまま表に並べたり、集計したりできます。
+# MAGIC
+# MAGIC ## はじめに押さえておく言葉
+# MAGIC - **JSON**: データを「項目名: 値」の組み合わせで書き表す書式です。例: `{"product_name": "イヤホン", "rating": 5}`。多くのプログラムやサービスがデータのやり取りに使っています
+# MAGIC - **JSON スキーマ**: JSON にどんな項目があり、それぞれにどんな種類の値（文字、整数、はい／いいえ など）が入るかを定めた「型紙」です
+# MAGIC - **Pydantic**: Python で、この型紙を分かりやすく書くためのライブラリです。型紙を書くと、JSON スキーマに自動で変換できます
+# MAGIC - **テーブル**: 行と列でできた表の形のデータです。Excel のシートのようなものだと考えてください
+# MAGIC - **SQL**: テーブルのデータを取り出したり集計したりするための言語です
+# MAGIC
+# MAGIC ## ノートブックの進め方
+# MAGIC - コードのセルをクリックして **Shift + Enter** で実行します。**必ず上から順番に実行してください**
+# MAGIC - 実行環境は Exercise 1 と同じです。画面右上の「接続」で **サーバーレス** を選び、右側の「環境」パネルで **環境バージョン 6** を選びます。Databricks Free Edition でそのまま実行できます
+# MAGIC - 所要時間は、ライブラリのインストールを含めて 5分ほどです
+# MAGIC - エラーが出たら、まず上のセルから順に実行し直してください。`json.loads` のところで失敗する場合は、LLM が決めた形で答えなかった可能性があります。もう一度実行するか、「モデルの選択」のセルで別のモデルを選んでください
+# MAGIC
+# MAGIC ## 補足: 型紙で使える制約について
+# MAGIC JSON スキーマでは、「1 以上 5 以下」（`minimum` / `maximum`）、「項目は 3 個まで」（`maxItems`）、「10 文字まで」（`maxLength`）のような制約も書けます。ただし、`strict: True`（型紙を厳密に守らせる設定）でこうした制約を受け付けるかどうかは、モデルによって違います。
+# MAGIC
+# MAGIC 2026年12月に試したところ、gpt-oss・Llama 4 Maverick・Qwen3-Next ではエラーにならず、`databricks-gemma-3-12b` ではエラー（`Invalid JSON schema`）になりました。このノートブックはモデルをランダムに選ぶので、どのモデルでも動くように、制約は型紙ではなく、各項目の説明（`description`）に文章で書いて LLM に伝えています。
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## セットアップ
+# MAGIC ## 準備: ライブラリのインストール、モデルの選択、クライアントの用意
+# MAGIC
+# MAGIC 次の3つのセルで、これから使う道具をそろえます（Exercise 1 とほぼ同じです）。
+# MAGIC - **ライブラリのインストール**: LLM を呼び出す `databricks-openai` と、型紙を書く `pydantic` を入れて、Python を再起動します。1〜2分かかります
+# MAGIC - **モデルの選択**: 使うモデルをランダムに1つ選び、`MODEL_NAME` に入れます
+# MAGIC - **クライアントの初期化**: LLM を呼び出す窓口（`client`）と、回答の文章だけを取り出す関数 `get_text` を用意します
 
 # COMMAND ----------
 
 # DBTITLE 1,必要なライブラリのインストール
-# MAGIC %pip install --upgrade databricks-sdk openai pydantic
-# MAGIC dbutils.library.restartPython()
+# MAGIC %pip install --upgrade databricks-openai pydantic
+# MAGIC %restart_python
 
 # COMMAND ----------
 
+# DBTITLE 1,モデルの選択
 import random
-MODEL_NAME = random.choice(["databricks-llama-4-maverick", "databricks-gpt-oss-120b", "databricks-gpt-oss-20b", "databricks-qwen3-next-80b-a3b-instruct", "databricks-gemma-3-12b"])
+
+# 使うモデルの候補（エンドポイント名の一覧）
+MODELS = [
+    "databricks-gpt-oss-120b",
+    "databricks-gpt-oss-20b",
+    "databricks-qwen3-next-80b-a3b-instruct",
+    "databricks-llama-4-maverick",
+    "databricks-gemma-3-12b",
+]
+MODEL_NAME = random.choice(MODELS)  # 候補の中からランダムに1つ選ぶ
+# MODEL_NAME = "databricks-gpt-oss-20b"  # 特定のモデルを使いたい場合は、先頭の「# 」を消して書き換える
 
 print(MODEL_NAME + " が選択されました。")
 
 # COMMAND ----------
 
 # DBTITLE 1,クライアントの初期化
-from databricks.sdk import WorkspaceClient
-from openai import OpenAI
+from databricks_openai import DatabricksOpenAI
 from pydantic import BaseModel, Field
 from typing import Literal, List
 import json
 
-# WorkspaceClientの初期化
-w = WorkspaceClient()
-client = w.serving_endpoints.get_open_ai_client()
+client = DatabricksOpenAI()  # LLM を呼び出す窓口。ノートブックではログイン情報が自動で使われる
+
+def get_text(response):
+    """LLM から返ってきたデータから、回答の文章だけを取り出す（推論モデルが「考えた内容」と「回答」を分けて返す形にも対応）"""
+    content = response.choices[0].message.content
+    if isinstance(content, list):
+        return "".join(block.get("text", "") for block in content if block.get("type") == "text")
+    return content or ""
 
 print("✅ クライアントの初期化が完了しました")
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 1: シンプルな構造化出力
+# MAGIC ## Step 1: 簡単な型紙で、レビューから3つの項目を取り出す
+# MAGIC
+# MAGIC **この Step でやること**:
+# MAGIC 1. Pydantic で型紙を書きます。項目は、製品名（`product_name`、文字）、評価（`rating`、整数）、感情（`sentiment`、`positive` / `negative` / `neutral` のどれか）の3つです
+# MAGIC 2. 1件のレビューの文章を用意します
+# MAGIC 3. `response_format` に型紙を渡して LLM を呼び出し、型紙どおりの JSON で答えさせます
+# MAGIC
+# MAGIC **なぜやるか**: 型紙を渡すだけで、自由な文章から決まった項目を取り出せることを確かめます。
+# MAGIC
+# MAGIC **見るところ**: 最初のセルに表示される「定義した JSON スキーマ」が、Pydantic で書いた型紙を変換したものです。最後のセルの「抽出された構造化データ」が、型紙どおりの3つの項目だけになっていることを確かめてください。
+# MAGIC
+# MAGIC （Pydantic の型紙は `class 名前(BaseModel):` という書き方で作ります。**クラス**とは、データの形をまとめて定義するための Python の仕組みです。`Field(description=...)` に書いた説明は、LLM が各項目に何を入れればよいかを判断する手がかりになります）
 
 # COMMAND ----------
 
 # DBTITLE 1,Pydanticモデルの定義（制約なし版）
 class SimpleReview(BaseModel):
-    """シンプルなレビュー構造"""
+    """1件のレビューから取り出す、簡単な項目の型紙"""
     product_name: str = Field(description="製品名")
     rating: int = Field(description="評価スコア（1から5の整数値、5が最高評価）")
     sentiment: Literal["positive", "negative", "neutral"] = Field(
         description="全体的な感情"
     )
 
-# スキーマの確認
+# Pydantic の型紙を、LLM に渡す JSON スキーマに変換して表示する
 print("【定義したJSONスキーマ】")
 print(json.dumps(SimpleReview.model_json_schema(), indent=2, ensure_ascii=False))
 
@@ -101,14 +152,11 @@ response = client.chat.completions.create(
         }
     },
     temperature=0.0,
-    reasoning_effort="low" # GPT-OSS用。デフォルトはmediumだが、lowに変更。
+    reasoning_effort="low"  # 推論モデルが考える量（low = 少なめ）。推論モデルでないモデルでは無視される
 )
 
-# 結果の取得とパース
-if MODEL_NAME in ["databricks-gpt-oss-20b", "databricks-gpt-oss-120b"]:
-    extracted_data = json.loads(response.choices[0].message.content[-1]["text"])
-else:
-    extracted_data = json.loads(response.choices[0].message.content)
+# 返ってきた JSON の文字列を、Python で扱えるデータに変換する（この変換をパースと呼ぶ）
+extracted_data = json.loads(get_text(response))
 
 print("\n【抽出された構造化データ】")
 print(json.dumps(extracted_data, indent=2, ensure_ascii=False))
@@ -116,20 +164,30 @@ print(json.dumps(extracted_data, indent=2, ensure_ascii=False))
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 2: 複雑な構造化出力
+# MAGIC ## Step 2: 詳しい型紙を作る
+# MAGIC
+# MAGIC **この Step でやること**: Step 1 より項目の多い型紙を作り、3件のレビューを用意します。新しく増える項目は次のとおりです。
+# MAGIC - `features`: 音質・バッテリーなど、機能ごとの評価の一覧。1つ1つがさらに「機能名・言及されたか・評価・コメント」を持つ、入れ子の形です
+# MAGIC - `key_issues` / `key_praises`: 問題点と長所の一覧
+# MAGIC - `would_recommend`: 人に勧めるか（はい／いいえ）
+# MAGIC - `urgency_level`: サポート窓口がどのくらい急いで対応すべきか（low / medium / high）
+# MAGIC
+# MAGIC **なぜやるか**: 実際の業務では、1つの文章から多くの項目をまとめて取り出したいことがよくあります。項目の中に一覧や入れ子があっても、型紙どおりに取り出せることを確かめます。
+# MAGIC
+# MAGIC **見るところ**: このセルでは型紙を作るだけなので、LLM はまだ呼び出しません。「詳細なJSONスキーマを定義しました」と表示されれば準備完了です。
 
 # COMMAND ----------
 
 # DBTITLE 1,詳細なレビュー構造の定義（制約なし版）
 class ProductFeature(BaseModel):
-    """製品の個別機能の評価"""
+    """製品の機能1つ分の評価（音質、バッテリーなど）"""
     feature_name: str = Field(description="機能名（例：音質、バッテリー、デザイン）")
     mentioned: bool = Field(description="この機能がレビューで言及されているか")
     rating: int = Field(description="この機能の評価（1-5の整数、5が最高）")
     comment: str = Field(description="この機能に関するコメントの簡潔な要約")
 
 class DetailedReview(BaseModel):
-    """詳細なレビュー分析"""
+    """1件のレビューから取り出す、詳しい項目の型紙"""
     product_name: str = Field(description="製品名")
     overall_rating: int = Field(description="総合評価（1-5の整数、5が最高）")
     sentiment: Literal["positive", "negative", "neutral"] = Field(
@@ -192,21 +250,27 @@ print(f"【{len(sample_reviews)}件のレビューサンプルを準備しまし
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 3: バッチ処理で複数レビューを分析
+# MAGIC ## Step 3: 3件のレビューを順番に分析する
+# MAGIC
+# MAGIC **この Step でやること**: 1件のレビューを分析する関数 `analyze_review` を作り、3件のレビューに順番に使います。システムプロンプトには、評価の付け方（1〜5 の意味）や緊急度の判断の基準を書いています。
+# MAGIC
+# MAGIC **なぜやるか**: 型紙だけでなく、判断の基準を文章で伝えると、LLM の答えが人の感覚に近くなり、レビューどうしで基準がそろいます。
+# MAGIC
+# MAGIC **見るところ**: レビューごとに、製品名、総合評価、感情、推奨するか、緊急度、長所、問題点、機能ごとの評価が表示されます。返品したいと書かれたマウスのレビュー（R001）の緊急度が `HIGH` になっているかを確かめてください。
 
 # COMMAND ----------
 
 # DBTITLE 1,レビュー分析関数の実装
 def analyze_review(review_text: str, review_id: str) -> dict:
     """
-    レビューテキストを構造化データに変換する
+    1件のレビューの文章を、詳しい型紙（DetailedReview）どおりのデータに変換する
     
-    Args:
-        review_text: レビューの生テキスト
-        review_id: レビューID
+    引数（関数に渡す値）:
+        review_text: レビューの文章
+        review_id: レビューを区別するための番号
     
-    Returns:
-        構造化されたレビューデータ
+    戻り値（関数が返す値）:
+        型紙どおりに取り出した項目（Python の辞書）
     """
     response = client.chat.completions.create(
         model=MODEL_NAME,
@@ -242,17 +306,13 @@ def analyze_review(review_text: str, review_id: str) -> dict:
             }
         },
         temperature=0.0,
-        reasoning_effort="low" # GPT-OSS用。デフォルトはmediumだが、lowに変更。
+        reasoning_effort="low"  # 推論モデルが考える量（low = 少なめ）。推論モデルでないモデルでは無視される
     )
     
-    # JSONパース
-    # 結果の取得とパース
-    if MODEL_NAME in ["databricks-gpt-oss-20b", "databricks-gpt-oss-120b"]:
-        result = json.loads(response.choices[0].message.content[-1]["text"])
-    else:
-        result = json.loads(response.choices[0].message.content)
+    # 返ってきた JSON の文字列を、Python で扱えるデータ（辞書）に変換する
+    result = json.loads(get_text(response))
     
-    result["review_id"] = review_id  # IDを追加
+    result["review_id"] = review_id  # どのレビューの結果か分かるように番号を付け足す
     
     return result
 
@@ -271,7 +331,7 @@ for review in sample_reviews:
     result = analyze_review(review['text'], review['id'])
     analyzed_reviews.append(result)
     
-    # 結果の表示
+    # 取り出した項目を見やすく表示する
     print(f"\n製品名: {result['product_name']}")
     print(f"総合評価: {result['overall_rating']}/5 ({'⭐' * result['overall_rating']})")
     print(f"感情: {result['sentiment']}")
@@ -298,14 +358,20 @@ for review in sample_reviews:
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 4: DataFrameに変換してビジネス分析
+# MAGIC ## Step 4: 結果を表にして集計する
+# MAGIC
+# MAGIC **この Step でやること**: 3件の分析結果を、**DataFrame**（Python で表を扱うための形。pandas というライブラリを使います）に並べ、平均評価、感情の内訳、勧める人の割合、急いで対応すべきレビューの数を計算します。
+# MAGIC
+# MAGIC **なぜやるか**: Structured Output で決まった形にそろえたからこそ、そのまま表にして計算できます。自由な文章のままでは、この集計はできません。
+# MAGIC
+# MAGIC **見るところ**: 1つめのセルの表で、1行が1件のレビューになっていること。2つめのセルの集計結果。
 
 # COMMAND ----------
 
 # DBTITLE 1,DataFrameへの変換
 import pandas as pd
 
-# メインデータの抽出
+# 各レビューの結果から、表に並べたい項目だけを取り出して DataFrame（表）にする
 df_reviews = pd.DataFrame([
     {
         "review_id": r["review_id"],
@@ -350,17 +416,26 @@ if len(urgent_reviews) > 0:
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 5: バリデーション関数の実装
+# MAGIC ## Step 5: 取り出した結果を点検する
+# MAGIC
+# MAGIC **この Step でやること**: 取り出した結果に、おかしなところがないかを点検する関数を作って使います。このような点検を **バリデーション** と呼びます。点検する内容は次のとおりです。
+# MAGIC - 評価が 1〜5 の範囲に入っているか
+# MAGIC - 評価と感情が食い違っていないか（例: 評価が 1 なのに感情が `positive`）
+# MAGIC - 評価が高いのに「勧めない」になっていないか
+# MAGIC
+# MAGIC **なぜやるか**: 型紙を使うと形はそろいますが、中身が正しいことまでは保証されません。LLM はまちがえることがあるので、実際の業務では、このような点検をプログラムで加えるのがふつうです。
+# MAGIC
+# MAGIC **見るところ**: レビューごとに ✅（問題なし）か ❌（理由つき）が表示されます。
 
 # COMMAND ----------
 
 # DBTITLE 1,カスタムバリデーション
 def validate_extracted_data(json_data: dict) -> tuple[bool, str]:
     """
-    抽出されたデータをバリデーションする
+    取り出した結果に、おかしなところがないかを点検する
     
-    Returns:
-        (is_valid, error_message)
+    戻り値:
+        (問題がなければ True, 結果の説明の文字列)
     """
     try:
         # 評価スコアの範囲チェック
@@ -372,7 +447,7 @@ def validate_extracted_data(json_data: dict) -> tuple[bool, str]:
             if not (1 <= feature['rating'] <= 5):
                 return False, f"feature ratingが範囲外: {feature['rating']}"
         
-        # ビジネスルールの検証
+        # 項目どうしの食い違いがないかを確かめる
         if json_data['overall_rating'] <= 2 and json_data['sentiment'] == 'positive':
             return False, "評価が低いのに感情がpositiveです"
         
@@ -387,7 +462,7 @@ def validate_extracted_data(json_data: dict) -> tuple[bool, str]:
     except Exception as e:
         return False, f"バリデーションエラー: {str(e)}"
 
-# 全レビューを検証
+# すべてのレビューの結果を点検する
 print("【データ品質チェック】\n")
 for review in analyzed_reviews:
     is_valid, message = validate_extracted_data(review)
@@ -397,38 +472,46 @@ for review in analyzed_reviews:
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## 🎁 おまけ: Databricksバッチ推論
+# MAGIC ## Step 6: SQL の AI 関数で、テーブルのデータをまとめて処理する
 # MAGIC
-# MAGIC ここまでは**リアルタイム推論**（1件ずつ処理）を行ってきましたが、
-# MAGIC 実務では**大量データを一括処理**する必要があることが多いです。
+# MAGIC ここまでは、Python から1件ずつ LLM を呼び出しました。実際の業務では、何千件、何万件ものデータがテーブルに入っていて、それをまとめて処理したいことがよくあります。
 # MAGIC
-# MAGIC Databricksでは以下の方法でバッチ推論が可能です：
-# MAGIC 1. **ai_query() 関数**: Spark DataFrameに対してLLM推論を適用
-# MAGIC 2. **Structured Streaming**: 準リアルタイムでの継続的処理
+# MAGIC Databricks では、SQL の中で使える **AI 関数** を使うと、テーブルの1行1行に LLM を使った処理をかけられます。データの量が多くても、Databricks が自動で手分けして（並列に）処理します。
+# MAGIC
+# MAGIC | 関数 | できること |
+# MAGIC |---|---|
+# MAGIC | `ai_query()` | 好きなモデルとプロンプトで処理する。`responseFormat` で回答の形（型紙）も指定できる |
+# MAGIC | `ai_classify()` | 指定した分類（ラベル）のどれに当たるかを判定する |
+# MAGIC | `ai_extract()` | 指定した項目を文章から抜き出す |
+# MAGIC | `ai_analyze_sentiment()` | 感情（positive / negative / neutral / mixed）を判定する |
+# MAGIC
+# MAGIC `ai_classify` などの用途の決まった関数は、モデルやプロンプトを自分で書かなくても使えます。
+# MAGIC
+# MAGIC **この Step でやること**:
+# MAGIC 1. データを保存する場所を作ります。Databricks では、テーブルを「カタログ」（いちばん大きな入れ物）→「スキーマ」（その中の区切り）→「テーブル」の3段階の場所に保存します。ここでの「スキーマ」は保存場所の区切りのことで、Step 1 の JSON スキーマ（型紙）とは別のものです
+# MAGIC 2. 8件のレビューをテーブルに保存します
+# MAGIC 3. 用途の決まった AI 関数で、感情・話題・良い点と悪い点を一度に判定します
+# MAGIC 4. `ai_query()` と `responseFormat` で、型紙どおりの JSON を作り、列に分けて新しいテーブルに保存します
+# MAGIC
+# MAGIC **見るところ**: それぞれのセルの下に表が表示されます。最後のセルでは、JSON が `rating` / `sentiment` / `main_issue` の3つの列に分かれていることを確かめてください。
 
 # COMMAND ----------
 
+# DBTITLE 1,保存先のカタログとスキーマを作成
 CATALOG = "handson"
 SCHEMA = "llm_lecture"
 TABLE = "batch_reviews"
 
+# spark.sql は、Python から SQL を実行するための書き方。IF NOT EXISTS は「まだなければ作る」という意味
 spark.sql(f"CREATE CATALOG IF NOT EXISTS {CATALOG}")
 spark.sql(f"CREATE SCHEMA IF NOT EXISTS {CATALOG}.{SCHEMA}")
+table_name = f"{CATALOG}.{SCHEMA}.{TABLE}"
 
 # COMMAND ----------
 
-# MAGIC %md
-# MAGIC ### 方法1: ai_query()を使ったバッチ推論
-# MAGIC
-# MAGIC `ai_query()`は、SQL/DataFrameで直接LLMを呼び出せる最も簡単な方法です。
-
-# COMMAND ----------
-
-# DBTITLE 1,サンプルデータの準備（Delta Tableとして保存）
+# DBTITLE 1,サンプルデータの準備（Delta テーブルとして保存）
 import pandas as pd
-from pyspark.sql import SparkSession
 
-# 大量のレビューデータを想定
 batch_reviews = [
     {"review_id": "B001", "product": "ノートPC", "review_text": "画面が綺麗で作業がはかどります。少し重いですが満足です。"},
     {"review_id": "B002", "product": "マウス", "review_text": "接続が安定しません。すぐに返品したいです。"},
@@ -440,197 +523,131 @@ batch_reviews = [
     {"review_id": "B008", "product": "外付けSSD", "review_text": "転送速度が速い！容量も十分で大満足。"},
 ]
 
-# Pandas DataFrameを作成
-pdf = pd.DataFrame(batch_reviews)
-
-# Spark DataFrameに変換
-df_batch = spark.createDataFrame(pdf)
-
-# Delta Tableとして保存（catalog.schema.table形式に注意）
-# Free Editionでは`main.default`スキーマを使用
-table_name = f"{CATALOG}.{SCHEMA}.{TABLE}"
-df_batch.write.format("delta").mode("overwrite").saveAsTable(table_name)
+# Spark（大量のデータを手分けして処理する仕組み）の表に変換し、テーブルとして保存する
+df_batch = spark.createDataFrame(pd.DataFrame(batch_reviews))
+df_batch.write.mode("overwrite").saveAsTable(table_name)
 
 print(f"✅ {len(batch_reviews)}件のレビューを {table_name} に保存しました")
-display(df_batch)
+display(spark.table(table_name))
 
 # COMMAND ----------
 
-# DBTITLE 1,ai_query()を使ったバッチ感情分析（SQL）
-resultDF = spark.sql(f"""
-SELECT 
+# DBTITLE 1,タスク別の AI 関数（モデル指定なし）
+display(spark.sql(f"""
+SELECT
   review_id,
-  product,
+  review_text,
+  ai_analyze_sentiment(review_text)                                   AS sentiment,
+  ai_classify(review_text, ARRAY('品質', '価格', '使い心地', '故障・不具合')) AS topic,
+  ai_extract(review_text, ARRAY('良い点', '悪い点'))                    AS points
+FROM {table_name}
+"""))
+
+# COMMAND ----------
+
+# DBTITLE 1,ai_query() で Structured Output（responseFormat）
+# responseFormat に回答の型紙を書くと、Step 1〜3 の response_format と同じように、回答の形が決まる
+result_df = spark.sql(f"""
+SELECT
+  review_id,
   review_text,
   ai_query(
     '{MODEL_NAME}',
-    CONCAT(
-      'レビューを読んで、感情を「positive」「negative」「neutral」のいずれかで分類してください。単語のみで回答してください。\n\nレビュー: ',
-      review_text
-    )
-  ) AS sentiment
-FROM {CATALOG}.{SCHEMA}.{TABLE}
+    CONCAT('次のレビューを分析してください。ratingは1〜5の整数です。\\n\\nレビュー: ', review_text),
+    responseFormat => 'STRUCT<result: STRUCT<rating: INT, sentiment: STRING, main_issue: STRING>>'
+  ) AS analysis
+FROM {table_name}
 """)
+display(result_df)
 
-display(resultDF)
+# COMMAND ----------
+
+# DBTITLE 1,JSON を列に展開して保存
+from pyspark.sql.functions import from_json, col
+
+# JSON の中身を、rating（整数）・sentiment（文字）・main_issue（文字）の3つの列に分ける
+analysis_schema = "rating INT, sentiment STRING, main_issue STRING"
+parsed_df = (
+    result_df
+    .withColumn("a", from_json(col("analysis"), analysis_schema))
+    .select("review_id", "review_text", "a.rating", "a.sentiment", "a.main_issue")
+)
+parsed_df.write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(f"{table_name}_analyzed")
+display(spark.table(f"{table_name}_analyzed"))
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ### 💡 ai_query()の特徴
-# MAGIC
-# MAGIC **メリット**:
-# MAGIC - SQLで簡単に実行できる（データアナリストにも使いやすい）
-# MAGIC - Sparkの分散処理で自動的に並列化
-# MAGIC - Delta Tableと統合しやすい
-# MAGIC
-# MAGIC **制限**:
-# MAGIC - Structured Outputsは現在サポートされていない（近日対応予定）
-# MAGIC - 複雑なロジックにはPythonの方が向いている
+# MAGIC ### 💡 ai_query() のポイント
+# MAGIC - SQL だけで書けるので、Python を書かない人（データの分析を担当する人など）も使えます
+# MAGIC - 処理は Databricks が自動で手分けするので、行数が増えても書き方は変わりません
+# MAGIC - `responseFormat` で回答の形を決めておけば、結果をそのまま列に分けられます
+# MAGIC - 結果をテーブルに保存しておけば、グラフを作ったり、ほかの分析に使ったりできます
 
 # COMMAND ----------
 
-# DBTITLE 1,ai_query()をPython DataFrameで使用
+# MAGIC %md
+# MAGIC ### 参考: 新しく届いたデータだけを処理する（ストリーミング）
+# MAGIC
+# MAGIC レビューが毎日増えていく場合、毎回すべての行を処理し直すのは無駄です。**ストリーミング**（Structured Streaming）を使うと、まだ処理していない新しい行だけに `ai_query()` をかけられます。どこまで処理したかは **チェックポイント** という記録に残し、次はその続きから処理します。チェックポイントは **ボリューム**（Databricks の中のファイル置き場）に保存します。
+# MAGIC
+# MAGIC 下のセルは書き方の例です。`trigger(availableNow=True)` を指定しているので、今たまっている分を処理したら止まります。何度実行してもやり直せるように、最初に前回のチェックポイントと結果のテーブルを消しています。
+# MAGIC
+# MAGIC **見るところ**: 8件それぞれに `sentiment`（感情）の列が付いた表が表示されます。
+
+# COMMAND ----------
+
+# DBTITLE 1,ストリーミング処理の例
 from pyspark.sql.functions import expr
 
-# Pythonでも同じことができる
-df_with_sentiment = df_batch.withColumn(
-    "sentiment",
-    expr(f"""
-        ai_query(
-            '{MODEL_NAME}',
-            CONCAT(
-                'レビューを読んで、感情を「positive」「negative」「neutral」のいずれかで分類してください。単語のみで回答してください。\\n\\nレビュー: ',
-                review_text
-            )
-        )
-    """)
+stream_df = (
+    spark.readStream.table(table_name)
+    .withColumn(
+        "sentiment",
+        expr(f"ai_query('{MODEL_NAME}', CONCAT('感情を positive / negative / neutral のどれか1語で答えてください: ', review_text))"),
+    )
 )
 
-print("【バッチ推論結果】")
-display(df_with_sentiment)
+# 何度実行してもやり直せるように、前回の結果のテーブルとチェックポイント（どこまで処理したかの記録）を消してから始める
+# （上のセルで元のテーブルを作り直しているため、古いチェックポイントのままだとエラーになる）
+spark.sql(f"CREATE VOLUME IF NOT EXISTS {CATALOG}.{SCHEMA}.checkpoints")
+checkpoint = f"/Volumes/{CATALOG}/{SCHEMA}/checkpoints/reviews_sentiment"
+dbutils.fs.rm(checkpoint, True)
+spark.sql(f"DROP TABLE IF EXISTS {table_name}_stream_sentiment")
 
-# COMMAND ----------
-
-# MAGIC %md
-# MAGIC ### 方法2: Structured Streamingによる準リアルタイム処理
-# MAGIC
-# MAGIC 新しいレビューが継続的に追加される場合、Structured Streamingを使用します。
-
-# COMMAND ----------
-
-# DBTITLE 1,Streaming処理の設定（デモ）
-from pyspark.sql.functions import expr, col
-
-# Streamingソースとして既存のDelta Tableを読み取る
-# 実際には、Kafkaやイベントハブからストリーミングデータを取得
-df_stream = spark.readStream.format("delta") .option("maxBytesPerTrigger", "10k").table(table_name)
-
-# ai_query()を適用
-df_stream_analyzed = df_stream.withColumn(
-    "sentiment",
-    expr("""
-        ai_query(
-            '{MODEL_NAME}',
-            CONCAT(
-                'レビューを読んで、感情を「positive」「negative」「neutral」のいずれかで分類してください。単語のみで回答してください。\\n\\nレビュー: ',
-                review_text
-            )
-        )
-    """)
+query = (
+    stream_df.writeStream
+    .option("checkpointLocation", checkpoint)
+    .trigger(availableNow=True)
+    .toTable(f"{table_name}_stream_sentiment")
 )
-
-# 結果をDelta Tableに書き込み（実際のストリーミング処理）
-# このセルは実行すると継続的に動作するため、デモではコメントアウト
-"""
-query = df_stream_analyzed.writeStream \
-    .format("delta") \
-    .option("checkpointLocation", "/tmp/checkpoints/reviews_sentiment") \
-    .outputMode("append") \
-    .toTable("main.default.reviews_with_sentiment")
-
 query.awaitTermination()
-"""
-
-print("⚠️ Streaming処理は継続的に実行されるため、このセルではコード例のみを示しています")
+display(spark.table(f"{table_name}_stream_sentiment"))
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## 📊 バッチ推論の使い分け
+# MAGIC ## 📊 処理のしかたの使い分け
 # MAGIC
-# MAGIC | 方法 | 適用ケース | メリット | デメリット |
+# MAGIC | 方法 | 向いている場面 | よいところ | 気をつけること |
 # MAGIC |------|----------|---------|----------|
-# MAGIC | **ai_query() + SQL** | シンプルな感情分析、要約、翻訳 | 実装が簡単、SQLで完結 | Structured Outputs未対応 |
-# MAGIC | **Pandas UDF** | 複雑な構造化出力、カスタムロジック | 柔軟性が高い、Structured Outputs対応 | パフォーマンスチューニングが必要 |
-# MAGIC | **Structured Streaming** | リアルタイムデータの継続的処理 | 準リアルタイム、スケーラブル | 複雑な設定が必要 |
+# MAGIC | **Python から1件ずつ（Step 1〜5）** | 試しながら作るとき、アプリに組み込むとき | 細かい調整がしやすい | 件数が多いと時間がかかる |
+# MAGIC | **用途の決まった AI 関数** | 感情の判定・分類・抽出などのよくある処理 | モデルもプロンプトも書かなくてよい | 細かい指示はできない |
+# MAGIC | **ai_query() + responseFormat** | 自分で決めた項目を大量のデータから取り出したいとき | SQL だけで書け、回答の形も決められる | プロンプトは自分で考える |
+# MAGIC | **ストリーミング** | 毎日データが増えるテーブル | 新しい行だけを処理できる | チェックポイントの管理が必要 |
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## 🎯 バッチ推論のベストプラクティス
+# MAGIC ## 🎓 Exercise 2 のまとめ
 # MAGIC
-# MAGIC 1. **データのパーティショニング**
-# MAGIC    - 大規模データは適切にパーティション分割
-# MAGIC    - `df.repartition(100)` で並列度を調整
+# MAGIC 1. **Structured Output**: 回答の形（JSON スキーマ）を先に決めて渡すと、LLM はその形で答えます。Pydantic を使うと型紙を分かりやすく書けます
+# MAGIC 2. **表にして集計**: 形がそろっているので、結果をそのまま表に並べて計算できます
+# MAGIC 3. **点検（バリデーション）**: 形がそろっても中身が正しいとは限らないので、プログラムで点検を加えます
+# MAGIC 4. **SQL の AI 関数**: `ai_classify()` / `ai_extract()` / `ai_analyze_sentiment()` で、よくある処理をテーブル全体にまとめてかけられます。`ai_query()` の `responseFormat` を使えば、自分で決めた項目も取り出せます
+# MAGIC 5. **ストリーミング**: 新しく届いた行だけを処理できます
 # MAGIC
-# MAGIC 2. **エラーハンドリング**
-# MAGIC    - UDF内で例外をキャッチし、部分的な失敗を許容
-# MAGIC    - 失敗したレコードは別テーブルに記録
-# MAGIC
-# MAGIC 3. **コスト管理**
-# MAGIC    - Foundation Model APIの料金はトークン数に応じて課金
-# MAGIC    - `max_tokens`を適切に設定してコストを制御
-# MAGIC
-# MAGIC 4. **モニタリング**
-# MAGIC    - 処理時間、失敗率、トークン消費量をログに記録
-# MAGIC    - Delta Tableの履歴機能で処理結果をバージョン管理
-# MAGIC
-# MAGIC 5. **増分処理**
-# MAGIC    - 全データを再処理せず、新規/更新レコードのみ処理
-# MAGIC    - `MERGE INTO`を使った効率的なデータ更新
-
-# COMMAND ----------
-
-# MAGIC %md
-# MAGIC ## 💡 次のステップ
-# MAGIC
-# MAGIC バッチ推論をマスターしたら、以下にチャレンジしてください：
-# MAGIC
-# MAGIC 1. **Databricks Workflows**と統合
-# MAGIC    - 定期的なバッチジョブとしてスケジュール実行
-# MAGIC    - 依存関係のある複数ジョブの連鎖実行
-# MAGIC
-# MAGIC 2. **Delta Lake最適化**
-# MAGIC    - `OPTIMIZE`コマンドでファイル圧縮
-# MAGIC    - `Z-ORDER`でクエリパフォーマンス向上
-# MAGIC
-# MAGIC 3. **MLflowとの統合**
-# MAGIC    - バッチ推論結果をMLflowで追跡
-# MAGIC    - モデルバージョン管理と実験比較
-# MAGIC
-# MAGIC 4. **Unity Catalogでのガバナンス**
-# MAGIC    - データアクセス権限の管理
-# MAGIC    - リネージ追跡でデータフローを可視化
-
-# COMMAND ----------
-
-# MAGIC %md
-# MAGIC ## 🎓 まとめ
-# MAGIC
-# MAGIC Exercise 2では以下を学びました：
-# MAGIC
-# MAGIC ### メインコンテンツ
-# MAGIC - Pydanticによる構造化スキーマ定義
-# MAGIC - Structured Outputsでの情報抽出
-# MAGIC - ビジネス分析のためのDataFrame変換
-# MAGIC
-# MAGIC ### おまけ: バッチ推論
-# MAGIC - `ai_query()`による大規模データ処理
-# MAGIC - Structured Streamingによる準リアルタイム処理
-# MAGIC
-# MAGIC これらのテクニックを組み合わせることで、
-# MAGIC **プロトタイプから本番環境までスケールするLLMアプリケーション**を構築できます！
+# MAGIC まず Python で1件ずつ試して型紙とプロンプトを決め、決まったら SQL の AI 関数でテーブル全体に広げる、という進め方は実際の業務でもよく使われます。
 
 # COMMAND ----------
 
