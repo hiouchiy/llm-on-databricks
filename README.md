@@ -57,6 +57,8 @@ ChatGPT のような AI の中身は **LLM（大規模言語モデル）** と�
 
 ## はじめ方
 
+> 画面ごとの詳しい手順と、各 Exercise で「正しく動いたときの見え方」は [ハンズオン手順書（docs/HANDSON_GUIDE.md）](docs/HANDSON_GUIDE.md) にまとめています。一人で進めるときは、こちらを見ながら進めてください。
+
 ### 1. Databricks Free Edition に登録する
 1. [Databricks Free Edition のページ](https://www.databricks.com/jp/learn/free-edition) を開き、「無料でサインアップ」を押します
 2. メールアドレスを入力すると、確認のコードがメールで届きます。そのコードを入力すると、自分専用の Databricks（ワークスペース）ができます
