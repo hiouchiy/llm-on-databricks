@@ -9,9 +9,12 @@
 # MAGIC
 # MAGIC 1. 評価に使う問題（学習に使っていない10問）を用意する
 # MAGIC 2. 学習前と学習後のモデルで、それぞれ答えを作る
-# MAGIC 3. お手本の答えとの「文字の重なり」で点数を付ける（BLEU / ROUGE / BERTScore）
-# MAGIC 4. 別の大きな LLM に採点させる（LLM ジャッジ）
-# MAGIC 5. 基準を満たしたモデルを登録し、名札（エイリアス）を付ける
+# MAGIC 3. まずは目で見比べる
+# MAGIC 4. いちばん簡単な指標（ござる率）で数える
+# MAGIC 5. 指標を増やし、お手本の答えとの重なりで点数を付ける（BLEU / ROUGE / BERTScore）
+# MAGIC 6. 別の大きな LLM に採点させる（LLM ジャッジ）
+# MAGIC 7. 結果を MLflow に記録する
+# MAGIC 8. 基準を満たしたモデルを登録し、名札（エイリアス）を付ける
 # MAGIC
 # MAGIC ## 前提知識
 # MAGIC - **評価**: モデルの出来を、決めた方法で点数にすること。点数の付け方を**評価指標**と呼びます
@@ -36,7 +39,7 @@
 # MAGIC 本人確認をしていない人は、講義中は講師のデモを見てください。本人確認をすれば、あとで各自実行できます。
 # MAGIC
 # MAGIC ### 時間の目安
-# MAGIC - 上から順にすべて実行して約9分です。いちばん時間がかかるのは、LLM に採点させる Step 4（約60回の呼び出し）と、モデルを登録する Step 5 です
+# MAGIC - 上から順にすべて実行して約9分です。いちばん時間がかかるのは、LLM に採点させる Step 6（約60回の呼び出し）と、モデルを登録する Step 8 です
 # MAGIC - 最初の実行では、ライブラリのインストールとモデルのダウンロードに数分かかります
 # MAGIC
 # MAGIC ### 学習後のモデルについて
@@ -45,7 +48,7 @@
 # MAGIC
 # MAGIC ### うまく動かないとき
 # MAGIC - 「CUDA available: False」と表示される → 接続先が GPU になっていません。上の 1〜3 を見直してください
-# MAGIC - Step 4 で時間切れや接続のエラーが出る → 採点に使う LLM の呼び出しが混み合っていることがあります。少し待ってから、そのセルだけ実行し直してください
+# MAGIC - Step 6 で時間切れや接続のエラーが出る → 採点に使う LLM の呼び出しが混み合っていることがあります。少し待ってから、そのセルだけ実行し直してください
 # MAGIC
 # MAGIC 動作を確認した環境（2026年12月）: AI v6（Python 3.12 / CUDA 13.0）＋ A10
 
@@ -114,13 +117,13 @@ print(f"CUDA available: {torch.cuda.is_available()}")
 # MAGIC
 # MAGIC **なぜテスト用から選ぶか**: 学習に使った問題で評価すると、お手本を丸暗記しているだけでも良い点が出てしまうからです。学習に使っていない問題で確かめます。
 # MAGIC
-# MAGIC どのデータで評価したかを MLflow に残しておくため、この10問を「MLflow のデータセット」としても登録します。
+# MAGIC 選んだ10問は、`prompt`（質問）と `ground_truth`（お手本の答え）の2列の表（pandas の **DataFrame**）にまとめます。どのデータで評価したかを MLflow に残しておくため、この表を「MLflow のデータセット」としても用意しておきます（Step 7 で記録します）。
 # MAGIC
-# MAGIC **見るところ**: 表に、`prompt`（質問）と `ground_truth`（お手本の答え）が10行並ぶこと。
+# MAGIC **見るところ**: 表に、`prompt` と `ground_truth` が10行並ぶこと。
 
 # COMMAND ----------
 
-# DBTITLE 1,データセットのロードとMLflow Datasetsへの登録
+# DBTITLE 1,データセットのロードと評価用の10問
 from datasets import load_dataset
 import pandas as pd
 
@@ -135,16 +138,17 @@ NUM_EVAL = 10
 # Exercise 5 で学習時の評価に使った先頭200件は避ける
 eval_dataset = dataset['test'].shuffle(seed=42).select(range(NUM_EVAL))
 
+# 1問ずつ取り出し、質問（input があれば instruction の後ろにつなげる）とお手本の答えの組をリストに足していく
 eval_data = []
 for sample in eval_dataset:
     prompt = sample['instruction']
     if sample.get('input') and sample['input'].strip():
         prompt = f"{prompt}\n\n{sample['input']}"
-    eval_data.append({'prompt': prompt, 'ground_truth': sample['output']})
+    eval_data.append({'prompt': prompt, 'ground_truth': sample['output']})   # append はリストの最後に1つ足す
 
 eval_df = pd.DataFrame(eval_data)
 
-# MLflow のデータセットとして登録しておくと、どのデータで評価したかを run に残せる
+# MLflow のデータセットとして用意しておくと、どのデータで評価したかを run に残せる
 dataset_source = mlflow.data.from_pandas(
     eval_df,
     source=DATASET_NAME,
@@ -159,10 +163,11 @@ display(eval_df)
 # MAGIC %md
 # MAGIC ## Step 2: 学習前と学習後のモデルで答えを作る
 # MAGIC
-# MAGIC **やること**: 学習前のモデル（ベースモデル）と、学習後のモデル（ベースモデル＋LoRA のアダプター）を読み込み、10問それぞれに答えさせます。
-# MAGIC `torch.manual_seed(42)` で乱数を固定しているので、何度実行してもほぼ同じ答えになります。
+# MAGIC ### 2-1. 2つのモデルを読み込む
 # MAGIC
-# MAGIC **見るところ**: 表の `base`（学習前）と `finetuned`（学習後）の列を見比べ、`ground_truth`（お手本）の口調に近いのはどちらかを確かめてください。
+# MAGIC **やること**: 学習前のモデル（ベースモデル）と、学習後のモデル（ベースモデル＋LoRA のアダプター）を読み込みます。学習後のモデルは、Exercise 5 で使った `AutoPeftModelForCausalLM` で、アダプターのフォルダから読み込みます。
+# MAGIC
+# MAGIC **見るところ**: 使ったアダプターのフォルダ名と、「✅ 2つのモデルのロード完了」の表示。
 
 # COMMAND ----------
 
@@ -170,10 +175,10 @@ display(eval_df)
 import os
 from transformers import AutoTokenizer, AutoModelForCausalLM
 from transformers.utils import logging as hf_logging
+from peft import AutoPeftModelForCausalLM
 
 # 生成のたびに出る max_length の注意書きなど、細かい警告を表示しない
 hf_logging.set_verbosity_error()
-from peft import AutoPeftModelForCausalLM
 
 base_model_id = "unsloth/gemma-3-270m-it"
 
@@ -203,14 +208,23 @@ print("✅ 2つのモデルのロード完了")
 
 # COMMAND ----------
 
-# DBTITLE 1,回答の生成
+# MAGIC %md
+# MAGIC ### 2-2. 答えを作る関数を用意する
+# MAGIC
+# MAGIC **やること**: 答えを作る手順（チャットテンプレート → 生成 → 文章に戻す）は Exercise 4・5 と同じです。これを `generate_response` という関数にし、10問まとめて答えさせる `generate_all` という関数も作ります。`generate_all` は、1問ごとにかかった時間も測ります（`time.time()` は、いまの時刻を秒で返す関数です）。
+# MAGIC
+# MAGIC このセルは関数を作るだけなので、何も表示されません。
+
+# COMMAND ----------
+
+# DBTITLE 1,答えを作る関数
 import time
 
 MAX_NEW_TOKENS = 150
 TEMPERATURE = 0.7
 
 def generate_response(model, tokenizer, prompt: str) -> str:
-    """モデルで応答を生成"""
+    """質問を1つ受け取り、モデルの答え（文章）を返す"""
     messages = [{"role": "user", "content": prompt}]
     inputs = tokenizer.apply_chat_template(
         messages,
@@ -233,6 +247,7 @@ def generate_response(model, tokenizer, prompt: str) -> str:
     return tokenizer.decode(generated_ids, skip_special_tokens=True)
 
 def generate_all(model, tokenizer, prompts):
+    """質問のリストに1つずつ答えさせ、答えのリストと、かかった時間（秒）のリストを返す"""
     predictions, times = [], []
     for prompt in prompts:
         start = time.time()
@@ -240,6 +255,18 @@ def generate_all(model, tokenizer, prompts):
         times.append(time.time() - start)
     return predictions, times
 
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### 2-3. 10問に答えさせる
+# MAGIC
+# MAGIC **やること**: 2つのモデルに、同じ10問を答えさせます。`torch.manual_seed(42)` で乱数を固定しているので、何度実行してもほぼ同じ答えになります。
+# MAGIC
+# MAGIC **見るところ**: 表に `base`（学習前）と `finetuned`（学習後）の答えが並ぶこと。中身は次の Step で見比べます。
+
+# COMMAND ----------
+
+# DBTITLE 1,回答の生成
 torch.manual_seed(42)
 base_predictions, base_times = generate_all(base_model, base_tokenizer, eval_df['prompt'])
 finetuned_predictions, finetuned_times = generate_all(finetuned_model, finetuned_tokenizer, eval_df['prompt'])
@@ -255,9 +282,71 @@ display(compare_df)
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 3: お手本との重なりで点数を付ける（BLEU / ROUGE / BERTScore）
+# MAGIC ## Step 3: まずは目で比べる
 # MAGIC
-# MAGIC **やること**: モデルの答えがお手本の答えにどれくらい似ているかを、昔からある3つの指標で点数にし、MLflow に記録します。
+# MAGIC **やること**: 点数を付ける前に、最初の3問について、お手本・学習前・学習後の答えを並べて読みます。
+# MAGIC
+# MAGIC **見るところ**: 学習後の答えが、お手本と同じ「ござる」口調になっているか。内容はお手本に近いか。
+
+# COMMAND ----------
+
+# DBTITLE 1,3問を並べて読む
+for i in range(3):
+    print(f"■ 質問 {i+1}: {eval_df['prompt'][i][:80]}")
+    print(f"【お手本】{eval_df['ground_truth'][i][:150]}")
+    print(f"【学習前】{base_predictions[i][:150]}")
+    print(f"【学習後】{finetuned_predictions[i][:150]}")
+    print("-" * 80 + "\n")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### 💡 目で比べるだけの課題
+# MAGIC - 3問なら読めますが、100問、1000問になると読み切れません
+# MAGIC - 読む人によって「良くなった」の判断が変わります。同じ人でも、日によって変わります
+# MAGIC - 設定を変えて学習し直したとき、前の結果と比べにくい
+# MAGIC
+# MAGIC そこで次の Step から、決まった方法で **点数** を付けます。まずはいちばん簡単な指標から始めます。
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Step 4: いちばん簡単な指標で測る（ござる率）
+# MAGIC
+# MAGIC **やること**: 10問の答えのうち、「ござる」系の言葉（`ござる`、`ござい` など）が入っている答えの割合を数えます。これを **ござる率** と呼ぶことにします。
+# MAGIC
+# MAGIC 使う Python の書き方:
+# MAGIC - `w in p`：文字 `w` が文章 `p` の中に含まれていれば `True`（正しい）、なければ `False`
+# MAGIC - `any(...)`：中身のどれか1つでも `True` なら `True`
+# MAGIC - `sum(... for p in predictions)`：`for` を1行で書いて、すべての答えについての結果を足し合わせる書き方（**内包表記**）。`True` は 1、`False` は 0 として数えられるので、「ござるが入っている答えの数」になります
+# MAGIC
+# MAGIC **見るところ**: 学習後（finetuned）のござる率が、学習前（base）より高いこと。
+
+# COMMAND ----------
+
+# DBTITLE 1,ござる率を数える
+GOZARU_WORDS = ['ござる', 'ござい', 'ござった', 'ござろう']
+
+def gozaru_rate(predictions):
+    """ござる口調を使った回答の割合（%）"""
+    return sum(any(w in p for w in GOZARU_WORDS) for p in predictions) / len(predictions) * 100
+
+print(f"ござる率: 学習前 {gozaru_rate(base_predictions):.0f}% → 学習後 {gozaru_rate(finetuned_predictions):.0f}%")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### 💡 ござる率だけでは分からないこと
+# MAGIC ござる率は、決まった言葉が入っているかを数えるだけです。答えの中身がお手本に近いかどうかは分かりません。極端に言えば、質問を無視して「ござる」とだけ答えても 100% になります。
+# MAGIC
+# MAGIC そこで次の Step では、お手本の答えとどれくらい似ているかを測る指標を足します。
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Step 5: 指標を増やす（お手本との重なり：BLEU / ROUGE / BERTScore）
+# MAGIC
+# MAGIC **やること**: モデルの答えがお手本の答えにどれくらい似ているかを、昔からある3つの指標で点数にします。
 # MAGIC
 # MAGIC | 指標 | 何を見るか | 点数の範囲 |
 # MAGIC |---|---|---|
@@ -267,85 +356,94 @@ display(compare_df)
 # MAGIC
 # MAGIC 日本語は英語と違って単語のあいだに空白がないため、BLEU と ROUGE は**1文字ずつ**に区切って計算しています。空白で区切ると、文全体が1つの単語扱いになり、点数がほとんど 0 になってしまうからです。
 # MAGIC
-# MAGIC あわせて、「ござる」系の言葉が入っている答えの割合（ござる率）も数えています。
+# MAGIC ### 5-1. 短い例で、点数の動きを見る
+# MAGIC
+# MAGIC いきなり10問で計算する前に、短い文で BLEU と ROUGE-L がどう変わるかを見ます。
+# MAGIC
+# MAGIC `lambda s: list(...)` は、名前を付けずにその場で作る小さな関数（**ラムダ式**）です。ここでは「文章 `s` から空白を除き、1文字ずつのリストにする」という区切り方を ROUGE に渡しています。
+# MAGIC
+# MAGIC **見るところ**: お手本と同じ文がいちばん高く、言い回しが違うと下がり、まったく違う文ではほぼ 0 になること。
+
+# COMMAND ----------
+
+# DBTITLE 1,短い例で BLEU / ROUGE を試す
+import evaluate
+
+bleu_metric = evaluate.load("sacrebleu")
+rouge_metric = evaluate.load("rouge")
+
+char_tokenizer = lambda s: list(s.replace(" ", ""))   # 1文字ずつに区切る
+
+reference = "日本の首都は東京でござる。"
+for candidate in ["日本の首都は東京でござる。", "日本の首都は東京です。", "猫が好きです。"]:
+    bleu = bleu_metric.compute(predictions=[candidate], references=[[reference]], tokenize="char")['score']
+    rouge = rouge_metric.compute(predictions=[candidate], references=[reference], tokenizer=char_tokenizer)
+    print(f"お手本「{reference}」 / 答え「{candidate}」 → BLEU={bleu:.1f}, ROUGE-L={rouge['rougeL']:.2f}")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### 5-2. 10問全体で計算する
+# MAGIC
+# MAGIC **やること**: 3つの指標と、Step 4 のござる率、答えの平均の長さ、1問あたりの時間をまとめて計算する関数 `compute_metrics` を作り、学習前と学習後の答えで計算します。BERTScore は日本語の BERT モデルをダウンロードするので、初回は少し時間がかかります。
 # MAGIC
 # MAGIC **見るところ**: 学習後（finetuned）のほうが、どの指標も高くなっているか。値はどれも「高いほどお手本に近い」という意味です。
 
 # COMMAND ----------
 
-# DBTITLE 1,評価指標の計算とMLflowへの記録
-import evaluate
+# DBTITLE 1,評価指標の計算
 from bert_score import score as bert_score
 
-bleu_metric = evaluate.load("sacrebleu")
-rouge_metric = evaluate.load("rouge")
+references = eval_df['ground_truth'].tolist()
 
-GOZARU_WORDS = ['ござる', 'ござい', 'ござった', 'ござろう']
+def compute_metrics(predictions, times):
+    """お手本（references）と比べた指標をまとめて計算し、辞書で返す"""
+    # BLEU（文字単位）
+    bleu = bleu_metric.compute(
+        predictions=predictions,
+        references=[[r] for r in references],   # BLEU はお手本を「リストのリスト」で受け取る
+        tokenize="char"
+    )['score']
 
-def gozaru_rate(predictions):
-    """ござる口調を使った回答の割合（%）"""
-    return sum(any(w in p for w in GOZARU_WORDS) for p in predictions) / len(predictions) * 100
+    # ROUGE（文字単位で区切る）
+    rouge = rouge_metric.compute(
+        predictions=predictions,
+        references=references,
+        tokenizer=char_tokenizer
+    )
 
-def evaluate_with_metrics(predictions, times, references, model_name, run_name):
-    with mlflow.start_run(run_name=run_name) as run:
-        mlflow.log_input(dataset_source, context="evaluation")
-        mlflow.log_params({
-            "model_name": model_name,
-            "eval_samples": len(references),
-            "max_new_tokens": MAX_NEW_TOKENS,
-            "temperature": TEMPERATURE,
-        })
+    # BERTScore（日本語BERTで意味の近さを測る）
+    _, _, F1 = bert_score(
+        predictions,
+        references,
+        model_type="tohoku-nlp/bert-base-japanese-v3",
+        num_layers=12,
+        verbose=False
+    )
 
-        # BLEU（文字単位）
-        bleu = bleu_metric.compute(
-            predictions=predictions,
-            references=[[r] for r in references],
-            tokenize="char"
-        )['score']
+    return {
+        "bleu": bleu,
+        "rouge1": rouge['rouge1'],
+        "rougeL": rouge['rougeL'],
+        "bertscore_f1": F1.mean().item(),
+        "gozaru_rate": gozaru_rate(predictions),
+        "avg_prediction_length": sum(len(p) for p in predictions) / len(predictions),
+        "avg_inference_time_sec": sum(times) / len(times),
+    }
 
-        # ROUGE（文字単位で区切る）
-        rouge = rouge_metric.compute(
-            predictions=predictions,
-            references=references,
-            tokenizer=lambda s: list(s.replace(" ", ""))
-        )
+base_metrics = compute_metrics(base_predictions, base_times)
+finetuned_metrics = compute_metrics(finetuned_predictions, finetuned_times)
 
-        # BERTScore（日本語BERTで意味の近さを測る）
-        _, _, F1 = bert_score(
-            predictions,
-            references,
-            model_type="tohoku-nlp/bert-base-japanese-v3",
-            num_layers=12,
-            verbose=False
-        )
+for name, m in [("base", base_metrics), ("finetuned", finetuned_metrics)]:
+    print(f"✅ {name}: BLEU={m['bleu']:.2f}, ROUGE-L={m['rougeL']:.4f}, "
+          f"BERTScore F1={m['bertscore_f1']:.4f}, ござる率={m['gozaru_rate']:.0f}%")
 
-        metrics = {
-            "bleu": bleu,
-            "rouge1": rouge['rouge1'],
-            "rougeL": rouge['rougeL'],
-            "bertscore_f1": F1.mean().item(),
-            "gozaru_rate": gozaru_rate(predictions),
-            "avg_prediction_length": sum(len(p) for p in predictions) / len(predictions),
-            "avg_inference_time_sec": sum(times) / len(times),
-        }
-        mlflow.log_metrics(metrics)
+# COMMAND ----------
 
-        # 回答の一覧を表として記録（MLflow UI の Artifacts で見られる）
-        mlflow.log_table(
-            pd.DataFrame({'prompt': eval_df['prompt'], 'ground_truth': references, 'prediction': predictions}),
-            "predictions.json"
-        )
-
-        print(f"✅ {model_name}: BLEU={bleu:.2f}, ROUGE-L={rouge['rougeL']:.4f}, "
-              f"BERTScore F1={metrics['bertscore_f1']:.4f}, ござる率={metrics['gozaru_rate']:.0f}%")
-        return {"run_id": run.info.run_id, "metrics": metrics}
-
-base_results = evaluate_with_metrics(
-    base_predictions, base_times, eval_df['ground_truth'].tolist(), base_model_id, "base-model"
-)
-finetuned_results = evaluate_with_metrics(
-    finetuned_predictions, finetuned_times, eval_df['ground_truth'].tolist(), f"{base_model_id} + LoRA", "finetuned-model-lora"
-)
+# MAGIC %md
+# MAGIC ### 5-3. 表とグラフで比べる
+# MAGIC
+# MAGIC **見るところ**: 4つの棒グラフのどれでも、右（finetuned）の棒が高いこと。指標ごとに点数の範囲が違うので、グラフは指標ごとに分けて描いています。
 
 # COMMAND ----------
 
@@ -356,8 +454,8 @@ metric_labels = {"bleu": "BLEU", "rougeL": "ROUGE-L", "bertscore_f1": "BERTScore
 
 comparison_df = pd.DataFrame({
     "指標": list(metric_labels.values()),
-    "ベースモデル": [base_results['metrics'][k] for k in metric_labels],
-    "ファインチューニング済み": [finetuned_results['metrics'][k] for k in metric_labels],
+    "ベースモデル": [base_metrics[k] for k in metric_labels],
+    "ファインチューニング済み": [finetuned_metrics[k] for k in metric_labels],
 })
 display(comparison_df)
 
@@ -365,30 +463,26 @@ display(comparison_df)
 # （グラフの文字は日本語フォントがなくても表示できるよう英語にしている）
 chart_titles = {"bleu": "BLEU", "rougeL": "ROUGE-L", "bertscore_f1": "BERTScore F1", "gozaru_rate": "Gozaru rate (%)"}
 fig, axes = plt.subplots(1, len(chart_titles), figsize=(14, 3.5))
-for ax, (key, label) in zip(axes, chart_titles.items()):
-    ax.bar(["base", "finetuned"], [base_results['metrics'][key], finetuned_results['metrics'][key]], color=["#9e9e9e", "#ff3621"])
+for ax, (key, label) in zip(axes, chart_titles.items()):   # zip は2つのリストを、前から1つずつ組にして取り出す
+    ax.bar(["base", "finetuned"], [base_metrics[key], finetuned_metrics[key]], color=["#9e9e9e", "#ff3621"])
     ax.set_title(label)
     ax.grid(axis='y', alpha=0.3)
 plt.tight_layout()
 plt.show()
-
-# 図を finetuned の run に保存
-with mlflow.start_run(run_id=finetuned_results['run_id']):
-    mlflow.log_figure(fig, "charts/comparison.png")
 
 # COMMAND ----------
 
 # MAGIC %md
 # MAGIC ### 💡 文字の重なりで測る指標の限界
 # MAGIC
-# MAGIC - BLEU や ROUGE は「お手本と同じ文字がどれだけ出たか」を数えるだけです。言い回しが違えば、内容が正しくても点数が低くなります
+# MAGIC - BLEU や ROUGE は「お手本と同じ文字がどれだけ出たか」を数えるだけです。言い回しが違えば、内容が正しくても点数が低くなります（5-1 の「東京です。」の例）
 # MAGIC - 「質問にちゃんと答えているか」「ござる口調か」のような観点は、文字の重なりでは測れません
 # MAGIC - そこで次の Step では、別の LLM に人の代わりに採点してもらいます。この方法を **LLM ジャッジ（LLM-as-a-Judge）** と呼びます
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 4: LLM に採点させる（LLM ジャッジ）
+# MAGIC ## Step 6: LLM に採点させる（LLM ジャッジ）
 # MAGIC
 # MAGIC **やること**: 学習前と学習後の答えを、大きな LLM（`databricks-gpt-oss-120b`）に採点させます。
 # MAGIC
@@ -406,10 +500,21 @@ with mlflow.start_run(run_id=finetuned_results['run_id']):
 # MAGIC **基準の書き方の注意**: `Guidelines` の基準は具体的に書きます。たとえば「文末がござる」とだけ書くと、ジャッジは「最後の文がござるで終わっているか」と厳密に読みます。
 # MAGIC このデータセットの答えは必ず「知らんけど。」で終わるので、正しく学習できていても不合格になってしまいます。人に採点を頼むときと同じで、誤解されない書き方が大切です。
 # MAGIC
+# MAGIC 進め方: 6-1 でスコアラーを用意し、6-2 で1問だけ採点して結果の形を確かめ、6-3 で全問を採点します。
+# MAGIC
 # MAGIC **補足（このノートブックでの書き方）**: MLflow では本来、`mlflow.genai.evaluate(data=..., scorers=scorers)` を1回呼ぶだけで採点でき、結果は1件ずつ画面で確認できます（採点の記録を「トレース」として保存するため）。
 # MAGIC ただし 2026年12月時点の Free Edition では、GPU の環境からトレースの保存先に接続できず、この関数がエラーになります。
 # MAGIC そこでこのノートブックでは、スコアラーを1件ずつ直接呼び、結果を表と点数として MLflow に記録しています。採点の中身は同じです。
 # MAGIC CPU のサーバーレスでは `mlflow.genai.evaluate` が動くので、いちばん下の「参考」に書き方を載せています。
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### 6-1. スコアラーを用意する
+# MAGIC
+# MAGIC `@scorer` は、すぐ下に書いた関数を「スコアラーとして使える関数」に変える印です（このような印を **デコレーター** と呼びます）。`uses_gozaru` は、Step 4 のござる率と同じ判定を1問ずつ行います。
+# MAGIC
+# MAGIC このセルは準備だけなので、スコアラーの名前だけが表示されます。
 
 # COMMAND ----------
 
@@ -432,6 +537,30 @@ scorers = [
     uses_gozaru,
 ]
 
+print("スコアラー:", [sc.name for sc in scorers])
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### 6-2. 1問だけ採点してみる
+# MAGIC
+# MAGIC スコアラーには、1問ぶんのデータを MLflow の決まった形で渡します。
+# MAGIC - `inputs`：質問
+# MAGIC - `outputs`：モデルの答え
+# MAGIC - `expectations`：お手本の答え（`Correctness` が使う）
+# MAGIC
+# MAGIC 下のセルの `to_genai_eval_data` は、10問をこの形に直す関数です。`[ ... for ... in ... ]` は Step 4 で見た内包表記で、10問ぶんのリストを1行で作っています。`call_scorer` は、スコアラーごとに必要な項目だけを選んで渡す関数です（中身は読み飛ばしてかまいません）。
+# MAGIC
+# MAGIC **見るところ**: スコアラーごとに、合否（`yes` / `no` や `True` / `False`）と、ジャッジが書いた **理由** が返ってくること。
+
+# COMMAND ----------
+
+# DBTITLE 1,採点用の形に直し、1問だけ採点する
+import inspect
+
+# ジャッジの呼び出しがトレースとして保存されないようにする（上の補足を参照）
+mlflow.tracing.disable()
+
 def to_genai_eval_data(predictions):
     """評価データを MLflow の形（inputs / outputs / expectations）に変換"""
     return [
@@ -443,20 +572,41 @@ def to_genai_eval_data(predictions):
         for (_, row), pred in zip(eval_df.iterrows(), predictions)
     ]
 
-def to_score(value):
-    """採点結果（yes/no や True/False）を 1/0 に変換"""
-    if isinstance(value, bool):
-        return int(value)
-    return 1 if str(value).lower() in ("yes", "true") else 0
-
-import inspect
-
 def call_scorer(sc, record):
     """スコアラーが受け取る引数（inputs / outputs / expectations）だけを渡して呼ぶ"""
     params = inspect.signature(sc.__call__).parameters
     if any(p.kind == p.VAR_KEYWORD for p in params.values()):
         return sc(**record)
     return sc(**{k: v for k, v in record.items() if k in params})
+
+# 学習後の答えの1問目だけを採点してみる
+record = to_genai_eval_data(finetuned_predictions)[0]
+print(f"質問: {record['inputs']['question'][:80]}")
+print(f"答え: {record['outputs'][:150]}\n")
+for sc in scorers:
+    feedback = call_scorer(sc, record)
+    # 組み込みのジャッジは Feedback（value と rationale）を、自作スコアラーは bool を返す
+    print(f"【{sc.name}】{getattr(feedback, 'value', feedback)}")
+    if getattr(feedback, "rationale", None):
+        print(f"  理由: {feedback.rationale[:200]}")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### 6-3. 全問を採点する
+# MAGIC
+# MAGIC **やること**: 学習前と学習後の10問ずつを、すべてのスコアラーで採点します。合否を 1（合格）と 0（不合格）に直し、スコアラーごとの平均（合格率）を出します。LLM を約60回呼び出すので、2〜3分かかります。
+# MAGIC
+# MAGIC **見るところ**: 表の `base` と `finetuned` の列の違い。読み方は次のセルで説明します。
+
+# COMMAND ----------
+
+# DBTITLE 1,LLM ジャッジによる評価の実行
+def to_score(value):
+    """採点結果（yes/no や True/False）を 1/0 に変換"""
+    if isinstance(value, bool):
+        return int(value)
+    return 1 if str(value).lower() in ("yes", "true") else 0
 
 def run_judges(predictions):
     """各回答をすべてのスコアラーで採点し、1件1行の表にする"""
@@ -465,7 +615,6 @@ def run_judges(predictions):
         row = {"question": record["inputs"]["question"][:80], "output": record["outputs"][:200]}
         for sc in scorers:
             feedback = call_scorer(sc, record)
-            # 組み込みのジャッジは Feedback（value と rationale）を、自作スコアラーは bool を返す
             value = getattr(feedback, "value", feedback)
             row[sc.name] = to_score(value)
             if getattr(feedback, "rationale", None):
@@ -473,22 +622,11 @@ def run_judges(predictions):
         rows.append(row)
     return pd.DataFrame(rows)
 
-# COMMAND ----------
-
-# DBTITLE 1,LLM ジャッジによる評価の実行
-# ジャッジの呼び出しがトレースとして保存されないようにする（上の補足を参照）
-mlflow.tracing.disable()
-
 judge_results, judge_tables = {}, {}
-for name, preds, run_id in [("base", base_predictions, base_results['run_id']),
-                            ("finetuned", finetuned_predictions, finetuned_results['run_id'])]:
+for name, preds in [("base", base_predictions), ("finetuned", finetuned_predictions)]:
     table = run_judges(preds)
-    means = {f"{sc.name}/mean": table[sc.name].mean() for sc in scorers}
-    # Step 3 と同じ run に、ジャッジの結果も記録する
-    with mlflow.start_run(run_id=run_id):
-        mlflow.log_metrics({k.replace("/", "_"): v for k, v in means.items()})
-        mlflow.log_table(table, "llm_judge_results.json")
-    judge_results[name], judge_tables[name] = means, table
+    judge_results[name] = {f"{sc.name}/mean": table[sc.name].mean() for sc in scorers}
+    judge_tables[name] = table
     print(f"✅ {name} の評価完了")
 
 judge_df = pd.DataFrame(judge_results)
@@ -500,9 +638,9 @@ display(judge_df)
 # MAGIC ### 🔍 結果の見方
 # MAGIC
 # MAGIC - 表の各行の `/mean` は「合格と判定された割合」です（0〜1。たとえば 0.6 なら10問中6問が合格）
-# MAGIC - 学習後（finetuned）で `gozaru_style` と `uses_gozaru` が上がっていれば、口調の学習はうまくいっています（試したときは 0 → 0.6 でした）
+# MAGIC - 学習後（finetuned）で `gozaru_style` と `uses_gozaru` が上がっていれば、口調の学習はうまくいっています（試したときは 0 → 0.6〜0.8 でした）
 # MAGIC - 一方で `correctness`（内容の正しさ）はほとんど変わりません。2.7億パラメータの小さなモデルはもともと知識が少なく、今回の学習で変えたのは主に話し方だからです
-# MAGIC - 次のセルで、1件ごとの採点結果と、ジャッジが書いた**理由**を確認できます。点数だけでなく理由を読むと、ジャッジの判断が妥当かどうかも確かめられます（同じ表は、MLflow の run の「アーティファクト」にある `llm_judge_results.json` にも保存されています）
+# MAGIC - 次のセルで、1件ごとの採点結果と、ジャッジが書いた**理由**を確認できます。点数だけでなく理由を読むと、ジャッジの判断が妥当かどうかも確かめられます
 
 # COMMAND ----------
 
@@ -512,10 +650,69 @@ display(judge_tables["finetuned"])
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 5: モデルを登録し、基準を満たしたら名札を付ける
+# MAGIC ## Step 7: 結果を MLflow に記録する
+# MAGIC
+# MAGIC **やること**: ここまでの結果を、モデルごとに1つの run として MLflow に記録します。あとで設定を変えて学習し直したときに、画面で並べて比べられるようにするためです。
+# MAGIC
+# MAGIC | 記録するもの | MLflow の関数 | 中身 |
+# MAGIC |---|---|---|
+# MAGIC | 評価データ | `log_input` | Step 1 の10問 |
+# MAGIC | 設定（パラメータ） | `log_params` | モデル名、問題数、`max_new_tokens`、`temperature` |
+# MAGIC | 点数（メトリクス） | `log_metrics` | Step 4〜6 の点数 |
+# MAGIC | 表 | `log_table` | 答えの一覧（`predictions.json`）と、ジャッジの結果（`llm_judge_results.json`） |
+# MAGIC | 図 | `log_figure` | Step 5 の棒グラフ（学習後の run だけ） |
+# MAGIC
+# MAGIC `with mlflow.start_run(...) as run:` の `with` は、「このブロックの中だけ run を開いておき、終わったら自動で閉じる」書き方です。ブロックの中で記録したものが、その run に入ります。
+# MAGIC
+# MAGIC **見るところ**: 2つの run の ID が表示されること。左のメニューの「エクスペリメント」から `llm-finetuning-evaluation` を開くと、`base-model` と `finetuned-model-lora` の2つの run が並びます。
+
+# COMMAND ----------
+
+# DBTITLE 1,MLflow への記録
+def log_run(run_name, model_name, predictions, metrics, judge_means, judge_table, figure=None):
+    """1つのモデルの評価結果を、1つの run として記録し、run の ID を返す"""
+    with mlflow.start_run(run_name=run_name) as run:
+        mlflow.log_input(dataset_source, context="evaluation")
+        mlflow.log_params({
+            "model_name": model_name,
+            "eval_samples": len(references),
+            "max_new_tokens": MAX_NEW_TOKENS,
+            "temperature": TEMPERATURE,
+        })
+        mlflow.log_metrics(metrics)
+        # メトリクスの名前に「/」は使えないので「_」に置き換える（例: correctness_mean）
+        mlflow.log_metrics({k.replace("/", "_"): v for k, v in judge_means.items()})
+        # 回答の一覧を表として記録（MLflow UI の Artifacts で見られる）
+        mlflow.log_table(
+            pd.DataFrame({'prompt': eval_df['prompt'], 'ground_truth': references, 'prediction': predictions}),
+            "predictions.json"
+        )
+        mlflow.log_table(judge_table, "llm_judge_results.json")
+        if figure is not None:
+            mlflow.log_figure(figure, "charts/comparison.png")
+        return run.info.run_id
+
+base_results = {
+    "metrics": base_metrics,
+    "run_id": log_run("base-model", base_model_id, base_predictions, base_metrics,
+                      judge_results["base"], judge_tables["base"]),
+}
+finetuned_results = {
+    "metrics": finetuned_metrics,
+    "run_id": log_run("finetuned-model-lora", f"{base_model_id} + LoRA", finetuned_predictions, finetuned_metrics,
+                      judge_results["finetuned"], judge_tables["finetuned"], figure=fig),
+}
+
+print(f"✅ base の run      : {base_results['run_id']}")
+print(f"✅ finetuned の run : {finetuned_results['run_id']}")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Step 8: モデルを登録し、基準を満たしたら名札を付ける
 # MAGIC
 # MAGIC **やること**: 学習後のモデルを Unity Catalog に登録します。登録するたびに、バージョン番号（1、2、3…）が自動で付きます。
-# MAGIC そのうえで、Step 4 の結果が基準を満たしていれば、そのバージョンに `champion`（いちばん良いもの）という**エイリアス**を付けます。
+# MAGIC そのうえで、Step 6 の結果が基準を満たしていれば、そのバージョンに `champion`（いちばん良いもの）という**エイリアス**を付けます。
 # MAGIC
 # MAGIC **エイリアス**は、バージョンに付ける名札です。使う側は「バージョン 3」ではなく「`@champion`」と指定してモデルを読み込みます。
 # MAGIC もっと良いモデルができたら、名札を新しいバージョンに付け替えるだけで、使う側のプログラムを変えずに中身を入れ替えられます。
@@ -536,6 +733,7 @@ client = MlflowClient()
 # （統合すると、読み込むときに peft が要らず、普通の transformers のモデルとして扱える）
 merged_model = finetuned_model.merge_and_unload()
 
+# Step 7 の finetuned の run に、モデルも一緒に記録する
 with mlflow.start_run(run_id=finetuned_results['run_id']):
     model_info = mlflow.transformers.log_model(
         transformers_model={"model": merged_model, "tokenizer": finetuned_tokenizer},
@@ -567,7 +765,7 @@ else:
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 6: 参考: モデルを API として公開する（Model Serving、コードの紹介のみ）
+# MAGIC ## Step 9: 参考: モデルを API として公開する（Model Serving、コードの紹介のみ）
 # MAGIC
 # MAGIC **Model Serving** は、登録したモデルを Web の API（ほかのプログラムからインターネット越しに呼び出せる窓口）として公開する仕組みです。
 # MAGIC Exercise 1〜3 で使った Foundation Model API も、この仕組みで動いています。
@@ -604,13 +802,14 @@ print(deployment_code)
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 7: 評価結果をレポートにまとめる
+# MAGIC ## Step 10: 評価結果をレポートにまとめる
 # MAGIC
 # MAGIC **やること**: ここまでの点数を1つの文章（Markdown 形式のレポート）にまとめて表示し、MLflow の run に保存します。
 # MAGIC
 # MAGIC **見るところ**: 学習前と学習後の点数の比較。MLflow の実験の画面で run を開くと、`reports/evaluation_report.md` としても読めます。
 
 # COMMAND ----------
+
 
 # DBTITLE 1,評価レポートの作成とMLflowへの保存
 from datetime import datetime

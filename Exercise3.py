@@ -91,15 +91,37 @@ print("✅ クライアントの初期化が完了しました")
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 1: ツールを1つ渡して、LLM が使おうとするかを見る
+# MAGIC ## Step 1: ツールなしで聞いた場合と、ツールを渡した場合を比べる
 # MAGIC
 # MAGIC **この Step でやること**:
-# MAGIC 1. 「指定した都市の天気を調べる」ツールの説明を書きます。説明には、ツールの名前、何をするツールか、どんな引数（都市名、温度の単位）を受け取るかを書きます
-# MAGIC 2. 「東京の天気を教えてください」という質問と、ツールの説明を一緒に LLM に送ります
+# MAGIC 1. まずはツールを渡さずに、「東京の天気を教えてください」と聞きます
+# MAGIC 2. 「指定した都市の天気を調べる」ツールの説明を書きます。説明には、ツールの名前、何をするツールか、どんな引数（都市名、温度の単位）を受け取るかを書きます
+# MAGIC 3. 同じ質問を、ツールの説明と一緒に LLM に送ります
 # MAGIC
-# MAGIC **なぜやるか**: LLM はツールを自分で動かすわけではありません。質問を読んで「このツールを、この引数で使ってほしい」という依頼を返すだけです。まずその依頼の中身を見ます。
+# MAGIC **なぜやるか**: LLM は、学習した内容から文章を作るだけなので、今日の天気は知りません。ツールを渡すと何が変わるのかを確かめます。なお、ツールを渡しても、LLM がツールを自分で動かすわけではありません。質問を読んで「このツールを、この引数で使ってほしい」という依頼を返すだけです。その依頼の中身を見ます。
 # MAGIC
-# MAGIC **見るところ**: 「LLMがツールを呼び出しました」と表示され、ツール名に `get_current_weather`、引数に `東京` が入っているか。ここではまだツールは実際に動いていません。
+# MAGIC **見るところ**:
+# MAGIC - 1 では、「今の天気は分からない」と断るか、それらしい天気を作って答えてしまうか
+# MAGIC - 3 では、「LLMがツールを呼び出しました」と表示され、ツール名に `get_current_weather`、引数に `東京` が入っているか。ここではまだツールは実際に動いていません
+
+# COMMAND ----------
+
+# DBTITLE 1,ツールなしで聞く
+response = client.chat.completions.create(
+    model=MODEL_NAME,
+    messages=[{"role": "user", "content": "東京の天気を教えてください"}],
+)
+print("【ツールなしの回答】")
+print(get_text(response))
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### 💡 ツールなしで困ること
+# MAGIC - LLM は、外のシステムにある今の情報を見られません。そのため「分からない」と断るか、もっともらしい作り話で答えてしまいます。事実と違う内容をそれらしく答えてしまうことを **ハルシネーション** と呼びます
+# MAGIC - 今の天気を正しく答えるには、天気を調べる仕組みが必要です
+# MAGIC
+# MAGIC そこで次のセルで、天気を調べるツールの説明を書き、LLM に渡します。
 
 # COMMAND ----------
 
@@ -136,6 +158,7 @@ print(json.dumps(tools, indent=2, ensure_ascii=False))
 
 # MAGIC %md
 # MAGIC ### 💡 ツールの説明に書くもの
+# MAGIC `tools` は、ツールの説明（辞書）を入れたリストです。ツールを増やすときは、このリストに辞書を足していきます。
 # MAGIC - `name`: ツールの名前です。あとで、この名前を見てどの関数を動かすかを決めます
 # MAGIC - `description`: 何をするツールかの説明です。LLM は、この説明を読んでツールを使うかどうかを判断するので、いちばん大事な部分です
 # MAGIC - `parameters`: ツールが受け取る引数の一覧と、それぞれの種類（文字、数 など）です。JSON スキーマ（JSON の型紙）の書き方で書きます
@@ -171,11 +194,6 @@ if message.tool_calls:
     for tool_call in message.tool_calls:
         print(f"\nツール名: {tool_call.function.name}")
         print(f"引数: {tool_call.function.arguments}")
-        
-        # JSON形式で整形表示
-        args = json.loads(tool_call.function.arguments)
-        print(f"\n【パースされた引数】")
-        print(json.dumps(args, indent=2, ensure_ascii=False))
 else:
     print("\n⚠️ ツールは呼び出されませんでした")
     print(f"通常の応答: {get_text(message)}")
@@ -198,6 +216,11 @@ else:
 # MAGIC **なぜやるか**: LLM はツールを使う依頼を返すだけなので、実際に動かすプログラムは人が用意する必要があります。ここで作る関数が、その「実際に動かす部分」です。
 # MAGIC
 # MAGIC **見るところ**: テストとして東京の天気を調べた結果（気温・天候・湿度）が表示されます。
+# MAGIC
+# MAGIC **コードの読み方**:
+# MAGIC - `def get_current_weather(location: str, unit: str = "celsius") -> dict:` の `: str` は「文字を受け取る」、`-> dict` は「辞書を返す」という目印です。書かなくても動きますが、読む人に分かりやすくなります
+# MAGIC - `unit: str = "celsius"` のように `=` で値を書いておくと、その引数を省いたときに使われる値（初期値）になります
+# MAGIC - `weather_data` は、都市名から天気を引くための辞書です。`weather_data["東京"]` と書くと、東京の天気が取り出せます
 
 # COMMAND ----------
 
@@ -261,93 +284,180 @@ print(json.dumps(test_result, indent=2, ensure_ascii=False))
 # MAGIC %md
 # MAGIC ## Step 3: ツールの結果を LLM に返して、回答を作らせる
 # MAGIC
-# MAGIC **この Step でやること**: Function Calling の流れをひと通りつなげた関数 `run_conversation` を作り、3つの質問で試します。流れは次のとおりです。
-# MAGIC 1. 質問とツールの説明を LLM に送る
-# MAGIC 2. LLM がツールを使う依頼を返したら、その引数で Step 2 の関数を実際に動かす
-# MAGIC 3. ツールの結果を、`role` を `tool` にしたメッセージとして会話に加え、もう一度 LLM に送る
-# MAGIC 4. LLM が、ツールの結果をもとに人が読む文章で回答する
+# MAGIC **この Step でやること**: Function Calling の流れを、1つずつセルに分けて手で動かします。
+# MAGIC 1. 質問とツールの説明を LLM に送り、ツールを使う依頼を受け取る（3-1）
+# MAGIC 2. 依頼の引数で、Step 2 の関数を実際に動かす（3-2）
+# MAGIC 3. LLM の依頼と、ツールの結果を、会話の履歴に足す（3-3）
+# MAGIC 4. 履歴をもう一度 LLM に送り、最終的な回答を受け取る（3-4）
+# MAGIC
+# MAGIC 最後に、この4つの手順を1つの関数にまとめ、別の質問でも試します（3-5）。
 # MAGIC
 # MAGIC **なぜやるか**: ツールを動かしただけでは、結果はただのデータです。それを LLM に返すことで、質問に合った自然な文章の回答になります。
 # MAGIC
-# MAGIC **見るところ**: 「ツール呼び出し」「ツールの実行結果」「最終回答」の順に表示されます。3つめの「機械学習とは何ですか？」は天気と関係がないので、ツールを使わずにそのまま答えるはずです。
+# MAGIC **見るところ**: 3-4 の最終回答に、ツールが返した気温や天気が使われているか。
 
 # COMMAND ----------
 
-# DBTITLE 1,完全なFunction Callingフローの実装
+# MAGIC %md
+# MAGIC ### 3-1: ツールを使う依頼を受け取る
+# MAGIC
+# MAGIC Exercise 1 の Step 4 と同じように、会話の履歴を `messages` というリストにためていきます。最初は利用者の質問だけです。
+# MAGIC
+# MAGIC LLM の依頼は、返事の `tool_calls` に入っています。依頼は複数来ることもあるのでリストになっており、ここでは1つ目を `tool_calls[0]` で取り出します。リストの順番は 0 から数えます。
+
+# COMMAND ----------
+
+# DBTITLE 1,3-1: ツールを使う依頼を受け取る
+user_query = "東京の天気を教えてください"
+messages = [{"role": "user", "content": user_query}]   # 会話の履歴。最初は質問だけ
+
+first_response = client.chat.completions.create(
+    model=MODEL_NAME,
+    messages=messages,
+    tools=tools,
+    tool_choice="auto",
+)
+assistant_message = first_response.choices[0].message   # LLM からの返事
+
+if assistant_message.tool_calls:
+    tool_call = assistant_message.tool_calls[0]          # 1つ目の依頼を取り出す
+    print("ツール名  :", tool_call.function.name)
+    print("引数      :", tool_call.function.arguments)
+    print("引数の種類:", type(tool_call.function.arguments).__name__)
+    print("依頼の番号:", tool_call.id)
+else:
+    print("ツールを使う依頼が返ってきませんでした。もう一度このセルを実行してください")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC 「引数の種類」が `str`（文字）になっていることに注目してください。見た目は辞書のようですが、JSON の書式で書かれた、ただの文字です。モデルによっては、`東京` が `東京` のような記号の並びで表示されます。これは JSON で日本語を表す別の書き方で、3-2 で辞書に変換すると「東京」に戻ります。「依頼の番号」は、あとで結果を返すときに、どの依頼への結果なのかを示すのに使います。
+# MAGIC
+# MAGIC ### 3-2: 依頼の引数で、ツールを実際に動かす
+# MAGIC
+# MAGIC 引数は文字のままでは、`location` の値だけを取り出せません。そこで `json.loads` で Python の辞書に変換します。辞書になれば、`args["location"]` のように項目名で値を取り出せます。
+# MAGIC
+# MAGIC `args.get("unit", "celsius")` は、`unit` があればその値を、なければ `"celsius"` を取り出す書き方です。LLM は `unit` を省くことがあるので、こうしておきます。
+# MAGIC
+# MAGIC 関数を呼ぶときは、`location=...` のように引数の名前を付けて値を渡しています（Exercise 1 の Step 1 で見たキーワード引数です）。
+
+# COMMAND ----------
+
+# DBTITLE 1,3-2: ツールを実際に動かす
+args = json.loads(tool_call.function.arguments)   # JSON の文字 → Python の辞書
+print("変換後の種類 :", type(args).__name__)
+print("location の値:", args["location"])
+
+tool_result = get_current_weather(
+    location=args["location"],
+    unit=args.get("unit", "celsius"),
+)
+print("\n【ツールの実行結果】")
+print(json.dumps(tool_result, indent=2, ensure_ascii=False))
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### 3-3: LLM の依頼と、ツールの結果を、会話の履歴に足す
+# MAGIC
+# MAGIC LLM に結果を返すときは、次の2つを順番に履歴へ足します。
+# MAGIC 1. LLM の依頼そのもの（`assistant` の発言）
+# MAGIC 2. ツールの結果。`role` を `tool` にして、`tool_call_id` に 3-1 の「依頼の番号」を入れます。`content` には文字しか入れられないので、`json.dumps` で辞書を JSON の文字に戻します（`json.loads` の逆の変換です）
+# MAGIC
+# MAGIC `ensure_ascii=False` は、日本語をそのまま読める形で書くための指定です。
+
+# COMMAND ----------
+
+# DBTITLE 1,3-3: 依頼と結果を履歴に足す
+messages.append(assistant_message)   # 1. LLM の依頼
+messages.append({                    # 2. ツールの結果
+    "role": "tool",
+    "tool_call_id": tool_call.id,
+    "content": json.dumps(tool_result, ensure_ascii=False),
+})
+
+print("【いまの会話の履歴】")
+print("1. user     :", messages[0]["content"])
+print("2. assistant:", tool_call.function.name, "を使ってほしい、という依頼")
+print("3. tool     :", messages[2]["content"])
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### 3-4: 履歴をもう一度送り、最終的な回答を受け取る
+# MAGIC
+# MAGIC LLM は履歴を読み、「天気を調べてほしいと頼み、その結果がこう返ってきた」という流れを踏まえて答えます。
+
+# COMMAND ----------
+
+# DBTITLE 1,3-4: 最終的な回答を受け取る
+second_response = client.chat.completions.create(
+    model=MODEL_NAME,
+    messages=messages,
+)
+print("【最終回答】")
+print(get_text(second_response))
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### 3-5: 4つの手順を関数にまとめる
+# MAGIC
+# MAGIC 質問を変えるたびに 3-1〜3-4 を書き直すのは大変です。そこで、質問を受け取って最終回答を返す関数 `run_conversation` にまとめます。中身は 3-1〜3-4 と同じで、次の2点だけを足しています。
+# MAGIC - 依頼が複数来ても扱えるように、`for tool_call in assistant_message.tool_calls:` で依頼を1つずつ処理する
+# MAGIC - ツールを使う依頼が来なかったとき（`else:` の部分）は、最初の返事をそのまま回答にする
+# MAGIC
+# MAGIC **見るところ**: 「東京」と「ニューヨーク（華氏）」はツールを使って答え、「機械学習とは何ですか？」は天気と関係がないので、ツールを使わずにそのまま答えるはずです。
+
+# COMMAND ----------
+
+# DBTITLE 1,3-5: Function Calling の流れを関数にまとめる
 def run_conversation(user_query: str) -> str:
-    """
-    質問を LLM に送り、ツールを使う依頼が返ってきたらツールを動かし、その結果を LLM に返して最終的な回答を作る
-    """
-    # 会話履歴
+    """質問を受け取り、必要ならツールを動かして、最終的な回答を返す（3-1〜3-4 をまとめたもの）"""
+    print("=" * 60)
+    print(f"【ユーザーの質問】{user_query}")
+
+    # 3-1: ツールを使う依頼を受け取る
     messages = [{"role": "user", "content": user_query}]
-    
-    print(f"{'='*60}")
-    print(f"【ユーザーの質問】\n{user_query}")
-    print(f"{'='*60}\n")
-    
-    # Step 1: LLMに問い合わせ（ツール定義付き）
-    print("Step 1: LLMにツールを提示して問い合わせ中...")
     response = client.chat.completions.create(
         model=MODEL_NAME,
         messages=messages,
         tools=tools,
-        tool_choice="auto"
+        tool_choice="auto",
     )
-    
-    response_message = response.choices[0].message
-    messages.append(response_message)
-    
-    # Step 2: ツール呼び出しの確認と実行
-    if response_message.tool_calls:
-        print("✅ LLMがツールの呼び出しを要求しました\n")
-        
-        for tool_call in response_message.tool_calls:
-            function_name = tool_call.function.name
-            function_args = json.loads(tool_call.function.arguments)
-            
-            print(f"【ツール呼び出し】")
-            print(f"関数名: {function_name}")
-            print(f"引数: {json.dumps(function_args, ensure_ascii=False)}")
-            
-            # Step 3: 実際の関数を実行
-            if function_name == "get_current_weather":
-                function_response = get_current_weather(
-                    location=function_args.get("location"),
-                    unit=function_args.get("unit", "celsius")
-                )
-            else:
-                function_response = {"error": "Unknown function"}
-            
-            print(f"【ツールの実行結果】")
-            print(json.dumps(function_response, indent=2, ensure_ascii=False))
-            
-            # Step 4: ツールの実行結果を会話履歴に追加
+    assistant_message = response.choices[0].message
+
+    if assistant_message.tool_calls:
+        messages.append(assistant_message)   # 3-3 の 1: LLM の依頼を履歴に足す
+
+        for tool_call in assistant_message.tool_calls:
+            # 3-2: 引数を辞書に変換して、ツールを動かす
+            args = json.loads(tool_call.function.arguments)
+            tool_result = get_current_weather(
+                location=args["location"],
+                unit=args.get("unit", "celsius"),
+            )
+            print(f"【ツール】{tool_call.function.name}({json.dumps(args, ensure_ascii=False)})")
+            print(f"  → {json.dumps(tool_result, ensure_ascii=False)}")
+
+            # 3-3 の 2: ツールの結果を履歴に足す
             messages.append({
                 "role": "tool",
                 "tool_call_id": tool_call.id,
-                "name": function_name,
-                "content": json.dumps(function_response, ensure_ascii=False)
+                "content": json.dumps(tool_result, ensure_ascii=False),
             })
-        
-        # Step 5: ツール実行結果を含めて再度LLMに問い合わせ
-        print("\nStep 2: ツール実行結果をLLMに渡して最終回答を生成中...\n")
+
+        # 3-4: 履歴をもう一度送り、最終回答を受け取る
         second_response = client.chat.completions.create(
             model=MODEL_NAME,
-            messages=messages
+            messages=messages,
         )
-        
         final_answer = get_text(second_response)
-        
     else:
-        # ツール呼び出しなし
-        print("⚠️ ツールは使用されませんでした\n")
-        final_answer = get_text(response_message)
-    
-    print(f"{'='*60}")
-    print(f"【最終回答】")
-    print(final_answer)
-    print(f"{'='*60}\n")
-    
+        print("（ツールは使われませんでした）")
+        final_answer = get_text(assistant_message)
+
+    print(f"【最終回答】\n{final_answer}\n")
     return final_answer
 
 # テスト実行
@@ -385,6 +495,10 @@ answer3 = run_conversation("機械学習とは何ですか？")
 # MAGIC **なぜやるか**: 実際のアプリでは、たくさんのツールの中から、質問に合うものを LLM が選びます。ツールの説明（`description`）をもとに、正しく選べるかを確かめます。
 # MAGIC
 # MAGIC **見るところ**: 質問ごとに「ツール: ○○」と表示される名前が、質問の内容に合っているか（在庫の質問なら `check_inventory`、送料の質問なら `calculate_shipping_cost`）。
+# MAGIC
+# MAGIC **コードの読み方**: 会話の関数 `run_multi_tool_conversation` は、Step 3 の `run_conversation` とほぼ同じです。違いは、3つのツールのどれが依頼されたかを、`if` / `elif`（「そうでなく、もし〜なら」）で見分けて、対応する関数を動かすところです。
+# MAGIC
+# MAGIC `get_current_weather(**function_args)` の `**` は、辞書の中身を「名前=値」の引数に広げて渡す書き方です。たとえば `function_args` が `{"location": "東京", "unit": "celsius"}` なら、`get_current_weather(location="東京", unit="celsius")` と書いたのと同じになります。ツールごとに引数の名前や数が違っても、同じ書き方で渡せます。
 
 # COMMAND ----------
 
@@ -721,6 +835,12 @@ else:
 # MAGIC このくり返しのように、LLM の外側で、ツールを動かす・会話の履歴を管理する・回数の上限を決める、といった役目を受け持つプログラムを **ハーネス** と呼びます。
 # MAGIC
 # MAGIC **見るところ**: 「ステップ1」「ステップ2」と、ツールを使った順番が表示されます。1つめのツールの結果（天気や在庫の数）を見てから、2つめのツールを選んでいるかを確かめてください。
+# MAGIC
+# MAGIC **コードの読み方**:
+# MAGIC - `TOOL_FUNCTIONS` は、ツールの名前から関数を引くための辞書です。`TOOL_FUNCTIONS["check_inventory"]` は `check_inventory` という関数そのものなので、後ろに `(**args)` を付けると、その関数を動かせます。Step 4 の `if` / `elif` の並びを、この1行で置き換えています
+# MAGIC - `for step in range(1, max_steps + 1):` は、`step` に 1, 2, …, 5 を順に入れてくり返します
+# MAGIC - くり返しの途中でも、`return` に来たところで関数は終わります。LLM がツールを使わずに答えたら、そこでくり返しを抜けて回答を返します
+# MAGIC - `max_steps: int = 5` は、省いたときに 5 になる引数です（Step 2 の `unit` と同じ書き方です）
 
 # COMMAND ----------
 

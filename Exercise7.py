@@ -77,7 +77,18 @@
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC 補足: インストールのセルが4行に分かれているのは、ライブラリどうしの相性の問題を避けるためです。
+# MAGIC 補足: インストールのセルの `%pip install` は、Python のライブラリを入れる命令です。4行は、それぞれ次のものを入れています。
+# MAGIC
+# MAGIC | 行 | 入れるもの |
+# MAGIC |---|---|
+# MAGIC | 1行目 | `torchaudio`（PyTorch で音声を扱う部品） |
+# MAGIC | 2行目 | Hugging Face のライブラリ、音声ファイルを読み書きする `soundfile`、LLM を呼ぶ `databricks-openai` など |
+# MAGIC | 3行目 | 音声コーデック（DACVAE）と、電子透かし（SilentCipher）など。`--no-deps` を付けて入れる |
+# MAGIC | 4行目 | 3行目のライブラリが動くのに必要な部品 |
+# MAGIC
+# MAGIC 最後の `%restart_python` は、入れたライブラリを使えるように Python を再起動する命令です。
+# MAGIC
+# MAGIC 3行目と4行目を分けているのは、ライブラリどうしの相性の問題を避けるためです。
 # MAGIC ライブラリは、動くのに必要な別のライブラリ（**依存ライブラリ**）も一緒に入れようとします。
 # MAGIC `descript-audiotools` は古い `protobuf` を必要としますが、ノートブック自体は新しい `protobuf` がないと動きません。
 # MAGIC そこで `--no-deps`（依存ライブラリを自動では入れない）を付けて入れ、必要なものは別の行で入れています。
@@ -98,13 +109,15 @@ assert torch.cuda.is_available(), "GPU（AI Runtime）に接続してくださ�
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 1: Irodori-TTS のプログラムを取得し、読み上げ用の関数を用意する
+# MAGIC ## Step 1: Irodori-TTS のプログラムを取得する
 # MAGIC
-# MAGIC **やること**
-# MAGIC 1. Irodori-TTS を動かすためのプログラムを GitHub（プログラムを公開・共有するサイト）からダウンロードします。2026年11月18日の版（コミット）に固定しているので、作者が更新しても同じように動きます
-# MAGIC 2. `say()` という関数を用意します。文章を渡すと音声を作り、その場で再生できるプレーヤーを表示します。モデル本体（重み）は、最初に使うときに Hugging Face から自動でダウンロードされます
+# MAGIC **やること**: Irodori-TTS を動かすためのプログラムを、GitHub（プログラムを公開・共有するサイト）からダウンロードします。
 # MAGIC
-# MAGIC **見るところ**: 「✅ 準備ができました」と表示されること。
+# MAGIC - `git clone` は、GitHub にあるプログラム一式を手元にコピーするコマンドです。ここでは Python の `subprocess.run` を使って、ノートブックの中から実行しています
+# MAGIC - `git checkout` で、2026年11月18日の版（コミット）に固定します。作者がプログラムを更新しても、この教材と同じように動きます
+# MAGIC - `sys.path.insert` は、「このフォルダーにある Python のプログラムも `import` できるようにする」という設定です
+# MAGIC
+# MAGIC **見るところ**: 「✅ Irodori-TTS のコードを取得しました」と表示されること。
 
 # COMMAND ----------
 
@@ -115,25 +128,106 @@ UPSTREAM_REPO = "https://github.com/Aratako/Irodori-TTS.git"
 UPSTREAM_SHA = "f01c08cd40c0afa62a862439a5de12f6dcf62054"  # 2026-11-18 時点の main（動作確認済み）
 WORK_DIR = "/tmp/irodori/Irodori-TTS"
 
-if not os.path.isdir(WORK_DIR):
+if not os.path.isdir(WORK_DIR):  # まだダウンロードしていなければ、ダウンロードする
     subprocess.run(["git", "clone", "-q", UPSTREAM_REPO, WORK_DIR], check=True)
-subprocess.run(["git", "-C", WORK_DIR, "checkout", "-q", UPSTREAM_SHA], check=True)
+subprocess.run(["git", "-C", WORK_DIR, "checkout", "-q", UPSTREAM_SHA], check=True)  # 決まった版に固定する
 sys.path.insert(0, WORK_DIR)
 print("✅ Irodori-TTS のコードを取得しました")
 
 # COMMAND ----------
 
-# DBTITLE 1,読み上げ用の関数を用意する
+# MAGIC %md
+# MAGIC ## Step 2: まずは1つの文章を、手順どおりに音声にしてみる
+# MAGIC
+# MAGIC 音声を作るまでの流れを、3つのセルに分けて1つずつ見ていきます。
+# MAGIC
+# MAGIC | セル | やること |
+# MAGIC |---|---|
+# MAGIC | ① モデルを読み込む | Hugging Face からモデル本体（重み）をダウンロードし、GPU に載せる |
+# MAGIC | ② 音声を作る | 読ませたい文章を渡して、音声のデータを作る |
+# MAGIC | ③ 再生する | 音声のデータを WAV（音声ファイルの形式の1つ）に変換して、プレーヤーを表示する |
+# MAGIC
+# MAGIC ①は1回目だけ時間がかかります（ダウンロードと読み込みで1〜2分）。
+
+# COMMAND ----------
+
+# DBTITLE 1,① モデルを読み込む
 import io, time
 import soundfile as sf
 from huggingface_hub import snapshot_download
 from IPython.display import Audio, display
 from irodori_tts.inference_runtime import InferenceRuntime, RuntimeKey, SamplingRequest
 
-_runtimes = {}
+start = time.time()
+# Hugging Face からモデルのファイルをダウンロードする（ダウンロードした場所が snap に入る）
+snap = snapshot_download(repo_id="Aratako/Irodori-TTS-v4.1-Small", allow_patterns=["model.safetensors", "tokenizer/*"])
 
-def load_tts(repo_id: str) -> InferenceRuntime:
-    """Hugging Face からモデルを取得して GPU に読み込む（2回目以降は読み込み済みのものを使う）"""
+# ダウンロードしたモデルを GPU（cuda）に読み込む。bf16 は16ビットの小数で、精度をほとんど落とさずにメモリを節約できる
+runtime = InferenceRuntime.from_key(RuntimeKey(
+    checkpoint=os.path.join(snap, "model.safetensors"),
+    model_device="cuda", model_precision="bf16",
+    codec_device="cuda", codec_precision="bf16",
+))
+print(f"モデルを読み込みました（{time.time() - start:.0f}秒）")
+
+# COMMAND ----------
+
+# DBTITLE 1,② 音声を作る
+request = SamplingRequest(
+    text="こんにちは。今日は大規模言語モデルの仕組みと、データブリックスでの使い方を学びます。",  # 読ませたい文章
+    seed=42,       # 乱数の出発点。同じ値なら同じ声になる（Step 4 で試す）
+    no_ref=True,   # お手本の声（参照音声）は使わない
+)
+start = time.perf_counter()
+result = runtime.synthesize(request, log_fn=None)
+print(f"音声を作りました（{time.perf_counter() - start:.2f}秒）")
+print("中身:", type(result.audio).__name__, "（数の並び）", "／ 1秒あたりの数:", result.sample_rate)
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC `result.audio` は、音の波の高さを細かく記録した **数の並び** です。1秒あたり `sample_rate` 個（ここでは 48,000 個）の数で、音声を表しています。
+# MAGIC このままでは聞けないので、次のセルで WAV の形に変換してプレーヤーに渡します。
+
+# COMMAND ----------
+
+# DBTITLE 1,③ 再生する
+audio = result.audio.detach().to("cpu", dtype=torch.float32).squeeze(0).numpy()  # GPU 上の数の並びを、ふつうの数の並びに変換する
+buf = io.BytesIO()                                    # メモリ上に、ファイルの代わりになる入れ物を用意する
+sf.write(buf, audio, result.sample_rate, format="WAV")  # 入れ物に WAV 形式で書き込む
+print(f"音声の長さ: {len(audio) / result.sample_rate:.1f}秒")
+display(Audio(data=buf.getvalue()))                   # 再生できるプレーヤーを表示する
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC **見るところ**: プレーヤーの ▶ を押して聞いてください。
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Step 3: 何度も使うので、1つの関数にまとめる
+# MAGIC
+# MAGIC この後は、文章や声の設定を変えて何度も音声を作ります。そのたびに ①〜③ を書くのは大変なので、まとめて **関数** にします。
+# MAGIC 関数は、「材料（引数）を渡すと、決まった手順を実行して結果を返す」ひとまとまりの処理です。`def 関数名(引数):` で作ります。
+# MAGIC
+# MAGIC ここで作る関数は2つです。
+# MAGIC - `load_tts(repo_id)`: ①をまとめたもの。同じモデルを2回目に使うときは、読み込み済みのものを使い回す（辞書 `_runtimes` に覚えておく）
+# MAGIC - `say(text, ...)`: ②と③をまとめたもの。文章を渡すと、音声を作ってプレーヤーを表示する
+# MAGIC
+# MAGIC `say` の引数のうち、`repo_id=...` のように `=` が付いているものは、省略したときに使われる値（既定値）があります。`**params` は、「`seed=1` や `caption="..."` のような追加の設定を、まとめて受け取る」という書き方です。
+# MAGIC
+# MAGIC `load_tts` の中の `if repo_id not in _runtimes:` は、「辞書にまだ入っていなければ」という意味です。入っていなければ読み込んで辞書に入れ、最後に辞書から取り出して返します。
+# MAGIC
+# MAGIC **見るところ**: 「✅ 準備ができました」と表示されたあと、`say` で Step 2 と同じ文章が読み上げられること。
+
+# COMMAND ----------
+
+# DBTITLE 1,読み上げ用の関数を用意する
+_runtimes = {"Aratako/Irodori-TTS-v4.1-Small": runtime}  # 読み込み済みのモデルを覚えておく辞書（Step 2 で読み込んだものを入れておく）
+
+def load_tts(repo_id):
+    """モデルを読み込む（Step 2 の ①）。2回目以降は、読み込み済みのものを返す"""
     if repo_id not in _runtimes:
         start = time.time()
         snap = snapshot_download(repo_id=repo_id, allow_patterns=["model.safetensors", "tokenizer/*"])
@@ -145,10 +239,10 @@ def load_tts(repo_id: str) -> InferenceRuntime:
         print(f"{repo_id} を読み込みました（{time.time() - start:.0f}秒）")
     return _runtimes[repo_id]
 
-def say(text: str, repo_id: str = "Aratako/Irodori-TTS-v4.1-Small", show: bool = True, **params) -> dict:
-    """text を読み上げ、音声を再生できる形で表示する。params には seed、caption、num_steps などを渡せる"""
+def say(text, repo_id="Aratako/Irodori-TTS-v4.1-Small", show=True, **params):
+    """文章を音声にして（Step 2 の ②）、プレーヤーを表示する（③）"""
     runtime = load_tts(repo_id)
-    params.setdefault("no_ref", True)  # 参照音声を使わない（声はシードと caption で決まる）
+    params.setdefault("no_ref", True)  # 指定がなければ、お手本の声は使わない
     start = time.perf_counter()
     result = runtime.synthesize(SamplingRequest(text=text, **params), log_fn=None)
     elapsed = time.perf_counter() - start
@@ -159,36 +253,34 @@ def say(text: str, repo_id: str = "Aratako/Irodori-TTS-v4.1-Small", show: bool =
     if show:
         print(f"音声 {seconds:.1f}秒 を {elapsed:.2f}秒 で生成（シード {result.used_seed}）")
         display(Audio(data=buf.getvalue()))
+    # 後で使えるように、音声のデータと時間をまとめて返す
     return {"wav": buf.getvalue(), "audio_seconds": seconds, "synth_seconds": elapsed, "seed": result.used_seed}
 
 print("✅ 準備ができました")
 
 # COMMAND ----------
 
-# MAGIC %md
-# MAGIC ## Step 2: まずは読み上げてみる
-# MAGIC
-# MAGIC **やること**: 1つの文章を読み上げさせます。
-# MAGIC 1回目は、モデルのダウンロードと GPU への読み込みに時間がかかります。
-# MAGIC
-# MAGIC **見るところ**: セルの下に表示されるプレーヤーの ▶ を押して聞いてください。
-# MAGIC 「音声 ◯秒 を ◯秒 で生成」は、何秒ぶんの音声を、何秒かけて作ったかという意味です。
-
-# COMMAND ----------
-
-# DBTITLE 1,基本の読み上げ
+# DBTITLE 1,関数で読み上げる
 _ = say("こんにちは。今日は大規模言語モデルの仕組みと、データブリックスでの使い方を学びます。", seed=42)
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 3: シードを変えると声が変わる
+# MAGIC 「音声 ◯秒 を ◯秒 で生成」は、何秒ぶんの音声を、何秒かけて作ったかという意味です。
+# MAGIC `_ = say(...)` の `_` は、「返ってきた値は使わない」という意味で、よく使われる書き方です。
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Step 4: シードを変えると声が変わる
 # MAGIC
 # MAGIC **やること**: 同じ文章を、シード（乱数の出発点）を 1、2、3 と変えて読み上げさせます。
 # MAGIC
 # MAGIC **仕組み**: このモデルはノイズから音声を作るので、最初のノイズ（乱数）が違うと、声も違ってきます。
 # MAGIC お手本の声（参照音声）を渡していないので、どんな声になるかはシードで決まります。
 # MAGIC Exercise 1 で、LLM の答えが Temperature（ばらつき）によって変わったのと似ています。
+# MAGIC
+# MAGIC `for seed in [1, 2, 3]:` は、「リストの値を1つずつ `seed` に入れて、字下げした行を繰り返す」という意味です（**for 文**）。ここでは `say` が3回実行されます。
 # MAGIC
 # MAGIC **見るところ**: 3つの声を聞き比べてください。気に入った声があれば、そのシードを使えば同じ声を何度でも出せます。
 
@@ -202,7 +294,7 @@ for seed in [1, 2, 3]:
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 4: 声の雰囲気を文章で指定する（ボイスデザイン）
+# MAGIC ## Step 5: 声の雰囲気を文章で指定する（ボイスデザイン）
 # MAGIC
 # MAGIC **やること**: `caption`（説明文）に声の特徴を書いて、同じ文章を3通りの声で読み上げさせます。
 # MAGIC Exercise 1 で、LLM のシステムプロンプトに「関西弁で」と書いて口調を変えたのと似た使い方です。
@@ -225,7 +317,7 @@ for caption in captions:
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 5: 蒸留モデルで速くする（40回 → 4回）
+# MAGIC ## Step 6: 蒸留モデルで速くする（40回 → 4回）
 # MAGIC
 # MAGIC **やること**: 同じ文章を、通常のモデルと蒸留モデルで読み上げさせ、生成にかかった時間と音を比べます。
 # MAGIC
@@ -234,6 +326,8 @@ for caption in captions:
 # MAGIC 講義で扱った DeepSeek R1 の蒸留モデルと同じく、大きな（または遅い）モデルのふるまいを、軽いモデルに移す考え方です。
 # MAGIC
 # MAGIC 公平に比べるため、測る前に1回ずつ動かしておきます（GPU は最初の1回だけ準備の時間がかかるため）。
+# MAGIC
+# MAGIC コードでは、2つのモデルを辞書 `models` に「表示名: モデルの名前」の組で入れています。`for label, repo_id in models.items():` と書くと、表示名と名前の組を1つずつ取り出して繰り返せます。蒸留モデルは、このセルで初めて読み込むので、1分ほどかかります。
 # MAGIC
 # MAGIC **見るところ**: 「音声 ◯秒 を ◯秒 で生成」の、生成にかかった秒数を比べてください。
 
@@ -264,7 +358,7 @@ for label, repo_id in models.items():
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 6: LLM に原稿を書かせて、TTS に読ませる
+# MAGIC ## Step 7: LLM に原稿を書かせて、TTS に読ませる
 # MAGIC
 # MAGIC **やること**
 # MAGIC 1. Exercise 1 で使った Foundation Model API の LLM（`databricks-gpt-oss-120b`）に、30秒ほどのナレーション原稿を書かせます
@@ -273,9 +367,11 @@ for label, repo_id in models.items():
 # MAGIC 文章を作る AI と、声を作る AI をつなげると、ナレーションや音声案内を自動で作れます。
 # MAGIC 講義の冒頭で見た CM も、このように役割の違う AI を順番につないで作っています。
 # MAGIC
-# MAGIC Irodori-TTS は1回に約30秒までしか話せないので、原稿を「。」「！」「？」で文ごとに分けて読み上げ、最後に1つにつなげます。
+# MAGIC まず LLM に原稿を書かせ、その後は「文ごとに分ける → 1文だけ試す → 全部を読んでつなげる」の順に、1つずつセルを進めます。
 # MAGIC
-# MAGIC **見るところ**: LLM が書いた原稿（1つ目のセル）と、それを読み上げたナレーション（2つ目のセル）。`topic` を好きなテーマに変えて試してみてください。
+# MAGIC LLM の呼び出し方は Exercise 1 と同じです。システムプロンプトで「英字や記号を使わない」と頼んでいる理由は、最後の観察ポイントで説明します。
+# MAGIC
+# MAGIC **見るところ**: LLM が書いた原稿が表示されること。`topic` を好きなテーマに変えて試してみてください。
 
 # COMMAND ----------
 
@@ -299,18 +395,68 @@ print(script)
 
 # COMMAND ----------
 
-# DBTITLE 1,原稿を読み上げる
+# MAGIC %md
+# MAGIC ### 原稿を文ごとに分ける
+# MAGIC
+# MAGIC Irodori-TTS は1回に約30秒までしか話せません。そこで原稿を「。」「！」「？」の後ろで区切り、1文ずつの **リスト**（`[ ]` で囲んだ、値を順番に並べたもの）にします。
+# MAGIC
+# MAGIC - `script.replace("\n", "")`: 原稿の改行を取り除く
+# MAGIC - `re.split(r"(?<=[。！？])", ...)`: 「。」「！」「？」の直後で文章を区切る。`re` は、文字のパターンで文章を探したり区切ったりするための標準ライブラリ
+# MAGIC - `[s for s in ... if s.strip()]`: 区切ったものを1つずつ `s` として取り出し、空白だけのものを除いて、新しいリストを作る（**内包表記**という書き方）
+# MAGIC
+# MAGIC **見るところ**: 1行に1文ずつ、番号付きで表示されること。
+
+# COMMAND ----------
+
+# DBTITLE 1,原稿を文ごとに分ける
 import re
-import numpy as np
 
 sentences = [s for s in re.split(r"(?<=[。！？])", script.replace("\n", "")) if s.strip()]
-voice = dict(caption="落ち着いた声の女性が、ラジオ番組でわかりやすく解説している。", seed=0)
+for i, s in enumerate(sentences, start=1):  # enumerate は、番号と中身を一緒に取り出す
+    print(i, s)
 
-pieces, sample_rate = [], None
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### まず1文だけ読み上げて、声を確かめる
+# MAGIC
+# MAGIC 全部の文を同じ声で読ませるため、声の設定（`caption` と `seed`）を辞書 `voice` にまとめておきます。
+# MAGIC `say(..., **voice)` と書くと、辞書の中身が `caption=...`, `seed=0` として `say` に渡されます。
+# MAGIC
+# MAGIC **見るところ**: 1文目が、ラジオの解説のような声で再生されること。声が気に入らなければ、`caption` や `seed` を変えてからもう一度実行してください。
+
+# COMMAND ----------
+
+# DBTITLE 1,1文目を読み上げる
+voice = {"caption": "落ち着いた声の女性が、ラジオ番組でわかりやすく解説している。", "seed": 0}
+_ = say(sentences[0], **voice)  # sentences[0] はリストの1つ目（番号は0から数える）
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### 全部の文を読み上げて、1つにつなげる
+# MAGIC
+# MAGIC `for` で1文ずつ読み上げ、できた音声をリスト `pieces` に順番にためていきます。文と文の間には、0.3秒の無音を入れます。
+# MAGIC
+# MAGIC - `sf.read(io.BytesIO(r["wav"]))`: `say` が返した WAV のデータを、数の並びに戻す
+# MAGIC - `np.zeros(...)`: 0 だけが並んだ数の並び。音の波の高さが 0 なので、無音になる。1秒あたり `sample_rate` 個なので、`sample_rate * 0.3` 個で 0.3 秒
+# MAGIC - `np.concatenate(pieces)`: ためた数の並びを、1本につなげる。`np`（NumPy）は数の並びを扱うライブラリ
+# MAGIC
+# MAGIC 文の数によって、1〜2分かかります。
+# MAGIC
+# MAGIC **見るところ**: 「◯文、◯秒のナレーションを作りました」と表示され、原稿全体が1つのプレーヤーで再生できること。
+
+# COMMAND ----------
+
+# DBTITLE 1,全部の文を読み上げてつなげる
+import numpy as np
+
+pieces = []
 for s in sentences:
-    r = say(s, repo_id="Aratako/Irodori-TTS-v4.1-Small", show=False, **voice)
+    r = say(s, show=False, **voice)                  # show=False なので、1文ずつのプレーヤーは表示しない
     audio, sample_rate = sf.read(io.BytesIO(r["wav"]))
-    pieces += [audio, np.zeros(int(sample_rate * 0.3))]  # 文と文の間に 0.3 秒の間を入れる
+    pieces.append(audio)                             # 読み上げた音声
+    pieces.append(np.zeros(int(sample_rate * 0.3)))  # 0.3 秒の無音
 
 narration = np.concatenate(pieces)
 buf = io.BytesIO()

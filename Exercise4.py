@@ -10,11 +10,13 @@
 # MAGIC 「LLM は、ダウンロードして動かせる1つのプログラム（とデータ）なんだ」という感覚をつかむのが目的です。
 # MAGIC
 # MAGIC 1. モデルをダウンロードして GPU に読み込む
-# MAGIC 2. 質問して答えを出させる（2通りの書き方）
-# MAGIC 3. 会話の続きを話させる
-# MAGIC 4. 質問応答・要約・感情の分類をさせてみる
-# MAGIC 5. 速さとメモリの使用量を測る
-# MAGIC 6. 複数の質問をまとめて処理する
+# MAGIC 2. まずは `pipeline` で、1行で答えさせる
+# MAGIC 3. その中で何が起きているか（トークン化 → チャットテンプレート → 生成 → 文章に戻す）を1つずつ見る
+# MAGIC 4. 3 の手順を関数にまとめる
+# MAGIC 5. 会話の続きを話させる
+# MAGIC 6. 質問応答・要約・感情の分類をさせてみる
+# MAGIC 7. 速さとメモリの使用量を測る
+# MAGIC 8. 複数の質問をまとめて処理する
 # MAGIC
 # MAGIC ## 前提知識
 # MAGIC - **モデル**: LLM の本体のこと。中身は大量の数値（**重み**、または**パラメータ**）の集まりで、この数値で「次にどの言葉が来やすいか」を計算します
@@ -166,112 +168,31 @@ if torch.cuda.is_available():
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 2: 質問して答えを出させる（チャットテンプレート）
+# MAGIC ## Step 2: まずは1行で答えさせる（pipeline）
 # MAGIC
-# MAGIC **やること**: Exercise 1 と同じ「メッセージのリスト」（`role` と `content` の組）で質問し、答えを生成させます。
+# MAGIC **やること**: `pipeline`（パイプライン）という便利な道具を使って、質問に答えさせます。`pipeline` は、質問を LLM が読める形に変える・答えを作る・答えを文章に戻す、という作業をまとめてやってくれます。
 # MAGIC
-# MAGIC **なぜテンプレートが必要か**: LLM の中身は「文章の続きを予測する」仕組みなので、どこからが人の発言で、どこからが自分の答えなのかを、決まった目印で区切って教える必要があります。
-# MAGIC この目印の付け方（**チャットテンプレート**）はモデルごとに違います。`apply_chat_template` を使うと、モデルに合った目印を自動で付けてくれます。
-# MAGIC Exercise 1 の Foundation Model API では、この作業を Databricks 側がやってくれていました。
+# MAGIC **なぜやるか**: まずは細かいことを気にせず、自分の GPU の上で LLM が動くことを確かめます。中で何が起きているかは、次の Step で1つずつ分解して見ます。
 # MAGIC
-# MAGIC 下のセルの `chat_with_model` 関数は、次の順に処理します。
-# MAGIC 1. メッセージにテンプレートを当てはめ、トークンの番号の並びにする
-# MAGIC 2. `model.generate()` で、続きのトークンを1つずつ生成する
-# MAGIC 3. 生成された部分だけを取り出し、文章に戻す
+# MAGIC 質問の渡し方は、Exercise 1 と同じ「メッセージのリスト」（`role` と `content` の組）です。
 # MAGIC
-# MAGIC **見るところ**: 答えが返ってくること。小さいモデルなので、内容が間違っていることもあります（北海道と答えられるかを見てみてください）。
+# MAGIC **見るところ**: 答えが返ってくること。小さいモデルなので、内容が間違っていることもあります。
 
 # COMMAND ----------
 
-# DBTITLE 1,基本的な会話（低レベルAPI）
-def chat_with_model(messages: list, max_new_tokens: int = 100, temperature: float = 0.7) -> str:
-    """
-    apply_chat_templateを使った会話生成
-    
-    Args:
-        messages: OpenAI形式のメッセージリスト
-        max_new_tokens: 生成する最大トークン数
-        temperature: 生成のランダム性
-    
-    Returns:
-        モデルの応答テキスト
-    """
-    # チャットテンプレートを適用してトークン化
-    inputs = tokenizer.apply_chat_template(
-        messages,
-        add_generation_prompt=True,  # モデルの応答プロンプトを追加
-        tokenize=True,
-        return_dict=True,
-        return_tensors="pt",
-    ).to(model.device)
-    
-    # 生成
-    with torch.no_grad():
-        outputs = model.generate(
-            **inputs,
-            max_new_tokens=max_new_tokens,
-            temperature=temperature,
-            do_sample=True if temperature > 0 else False,
-            top_p=0.9,
-            pad_token_id=tokenizer.eos_token_id
-        )
-    
-    # 入力部分を除いて、生成されたテキストのみをデコード
-    generated_ids = outputs[0][inputs["input_ids"].shape[-1]:]
-    response = tokenizer.decode(generated_ids, skip_special_tokens=True)
-    
-    return response
-
-# テスト実行
-messages = [
-    {"role": "user", "content": "日本の最も北にある都道府県は？"}
-]
-
-print("【ユーザー】")
-print(messages[0]["content"])
-print("\n【モデル】")
-response = chat_with_model(messages, max_new_tokens=150, temperature=0.7)
-print(response)
-
-# COMMAND ----------
-
-# MAGIC %md
-# MAGIC ### 💡 コードのポイント
-# MAGIC
-# MAGIC - `add_generation_prompt=True`: 最後に「ここからアシスタントの答え」という目印を付ける。これがないと、モデルは質問の続きを書いてしまうことがある
-# MAGIC - `return_tensors="pt"`: 結果を PyTorch（深層学習のライブラリ）で扱える形（テンソル＝数値の配列）で受け取る
-# MAGIC - `return_dict=True`: 結果を辞書の形で受け取り、`model.generate()` にそのまま渡せるようにする
-# MAGIC - `outputs[0][inputs["input_ids"].shape[-1]:]`: モデルの出力には入力した質問も含まれるので、質問の長さより後ろ（＝新しく生成した部分）だけを取り出している
-
-# COMMAND ----------
-
-# MAGIC %md
-# MAGIC ## Step 3: もっと短く書く（pipeline）
-# MAGIC
-# MAGIC **やること**: Step 2 と同じことを、`pipeline` という便利な道具を使って数行で書きます。
-# MAGIC `pipeline` は、テンプレートの適用・生成・文章への変換をまとめてやってくれます。
-# MAGIC 手軽に試すときは `pipeline`、細かく制御したいときは Step 2 の書き方、と使い分けます。
-# MAGIC
-# MAGIC **見るところ**: Step 2 と同じように答えが返ってくること。
-
-# COMMAND ----------
-
-# DBTITLE 1,Pipeline APIによる会話
+# DBTITLE 1,pipeline で答えさせる
 from transformers import pipeline
 
-# チャット用のpipelineを作成
+# 「文章を作る（text-generation）」ための pipeline を、さきほど読み込んだモデルとトークナイザーで作る
 pipe = pipeline(
     "text-generation",
     model=model,
     tokenizer=tokenizer,
-    max_new_tokens=100,
-    do_sample=True,
-    temperature=0.7
+    max_new_tokens=100,   # 答えの長さの上限（トークン数）
+    do_sample=True,       # 確率に従ってトークンを選ぶ（毎回少し違う答えになる）
+    temperature=0.7,      # 答えのばらつき（Exercise 1 の Temperature と同じ）
 )
 
-print("【Pipeline APIを使用した会話】\n")
-
-# メッセージ形式で会話
 messages = [
     {"role": "user", "content": "機械学習とは何ですか？簡潔に説明してください。"}
 ]
@@ -281,13 +202,181 @@ result = pipe(messages)
 print("【ユーザー】")
 print(messages[0]["content"])
 print("\n【モデル】")
-# Pipelineは生成されたテキスト全体を返すので、最後のアシスタント応答を抽出
+# pipeline は「質問＋答え」の会話全体を返すので、最後の発言（モデルの答え）だけを表示する
 print(result[0]["generated_text"][-1]["content"])
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 4: 会話の続きを話させる（マルチターン会話）
+# MAGIC ## Step 3: pipeline の中で何が起きているかを、1つずつ見る
+# MAGIC
+# MAGIC `pipeline` は便利ですが、中で何が起きているかは見えません。ここでは同じ処理を4つに分けて、1つずつ実行します。
+# MAGIC
+# MAGIC 1. **トークン化**：文章をトークンに分け、番号（ID）に置き換える
+# MAGIC 2. **チャットテンプレート**：「ここまでが人の発言、ここからがあなたの答え」という目印を付ける
+# MAGIC 3. **生成**：次のトークンを1つずつ予測して、番号の並びを伸ばしていく
+# MAGIC 4. **文章に戻す**：番号の並びを文章に戻す（デコード）
+# MAGIC
+# MAGIC 講義で見た「次のトークン予測」が、実際にこの順番で動いていることを確かめます。
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### 3-1. トークン化：文章を番号の並びにする
+# MAGIC
+# MAGIC **見るところ**: 日本語の文章が、どんな単位（トークン）に分かれるか。それぞれのトークンに番号が付いていること。LLM が受け取るのは、この番号の並びです。
+
+# COMMAND ----------
+
+# DBTITLE 1,文章をトークンに分ける
+text = "日本の首都は東京です。"
+
+token_ids = tokenizer.encode(text, add_special_tokens=False)          # 文章 → 番号の並び
+tokens = tokenizer.convert_ids_to_tokens(token_ids)                    # 番号 → トークンの文字
+
+print(f"文章　　: {text}")
+print(f"トークン: {tokens}")
+print(f"番号　　: {token_ids}")
+print(f"トークン数: {len(token_ids)}")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### 3-2. チャットテンプレート：人の発言とモデルの答えを区切る目印を付ける
+# MAGIC
+# MAGIC LLM の中身は「文章の続きを予測する」仕組みなので、どこからが人の発言で、どこからが自分の答えなのかを、決まった目印で区切って教える必要があります。この目印の付け方を **チャットテンプレート** といい、モデルごとに違います。
+# MAGIC `apply_chat_template` を使うと、モデルに合った目印を自動で付けてくれます（Exercise 1 の Foundation Model API では、これを Databricks 側がやってくれていました）。
+# MAGIC
+# MAGIC ここではまず `tokenize=False` を指定して、目印を付けた結果を **文字のまま** 表示します。
+# MAGIC
+# MAGIC **見るところ**: 質問の前後に `<start_of_turn>user` や `<start_of_turn>model` のような目印が付いていること。最後の `<start_of_turn>model` が「ここからあなたの答えを書いて」という合図です（`add_generation_prompt=True` で付きます）。
+
+# COMMAND ----------
+
+# DBTITLE 1,チャットテンプレートを当てはめた結果を見る
+messages = [
+    {"role": "user", "content": "日本の最も北にある都道府県は？"}
+]
+
+prompt_text = tokenizer.apply_chat_template(
+    messages,
+    add_generation_prompt=True,   # 最後に「ここから答え」の目印を付ける
+    tokenize=False,               # 番号にせず、文字のまま返す（中身を見るため）
+)
+print(prompt_text)
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### 3-3. 生成：次のトークンを1つずつ予測する
+# MAGIC
+# MAGIC 目印を付けた文章を番号の並びにして、`model.generate()` に渡します。`generate` は、次のトークンを予測して付け足すことを、`max_new_tokens` 回まで繰り返します。
+# MAGIC
+# MAGIC - `return_tensors="pt"`：結果を PyTorch（深層学習のライブラリ）で扱える形（テンソル＝数値の配列）で受け取る
+# MAGIC - `.to(model.device)`：データをモデルと同じ GPU に移す
+# MAGIC - `with torch.no_grad():`：`with` は「このブロックの中だけ、ある設定を有効にする」という Python の書き方です。ここでは「学習用の記録を取らない」設定にして、メモリと時間を節約しています
+# MAGIC
+# MAGIC **見るところ**: 入力のトークン数と、生成後のトークン数。生成後の番号の並びは、入力の続きとして伸びています。
+
+# COMMAND ----------
+
+# DBTITLE 1,答えのトークンを生成する
+inputs = tokenizer.apply_chat_template(
+    messages,
+    add_generation_prompt=True,
+    tokenize=True,          # 今度は番号の並びにする
+    return_dict=True,       # model.generate() にそのまま渡せる形（辞書）で受け取る
+    return_tensors="pt",
+).to(model.device)
+
+with torch.no_grad():
+    outputs = model.generate(
+        **inputs,                 # 辞書の中身（番号の並びなど）をまとめて渡す書き方
+        max_new_tokens=150,
+        do_sample=True,
+        temperature=0.7,
+        top_p=0.9,                # 確率の高い候補だけから選ぶ（変な言葉が出にくくなる）
+        pad_token_id=tokenizer.eos_token_id,
+    )
+
+input_length = inputs["input_ids"].shape[-1]
+print(f"入力のトークン数　: {input_length}")
+print(f"生成後のトークン数: {outputs.shape[-1]}（このうち {outputs.shape[-1] - input_length} 個が新しく作られた）")
+print(f"新しく作られた番号: {outputs[0][input_length:].tolist()}")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### 3-4. 文章に戻す（デコード）
+# MAGIC
+# MAGIC モデルの出力には、入力した質問の番号も含まれています。そこで、入力の長さより後ろ（＝新しく作られた部分）だけを取り出し、`tokenizer.decode` で文章に戻します。`skip_special_tokens=True` は、目印のトークンを表示しないという指定です。
+# MAGIC
+# MAGIC **見るところ**: 番号の並びが、読める答えの文章に戻っていること。
+
+# COMMAND ----------
+
+# DBTITLE 1,番号の並びを文章に戻す
+generated_ids = outputs[0][input_length:]               # 新しく作られた部分だけを取り出す
+answer = tokenizer.decode(generated_ids, skip_special_tokens=True)
+
+print("【ユーザー】")
+print(messages[0]["content"])
+print("\n【モデル】")
+print(answer)
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Step 4: 4つの手順を関数にまとめる
+# MAGIC
+# MAGIC **やること**: Step 3 の「テンプレート → 生成 → 文章に戻す」を、`chat_with_model` という **関数** にまとめます。関数とは、何度も使う処理に名前を付けて、1行で呼び出せるようにしたものです（`def 名前(引数):` で作ります。**引数** は、関数に渡す材料です）。
+# MAGIC
+# MAGIC この後の Step では、この関数を何度も使います。
+# MAGIC
+# MAGIC **見るところ**: 関数を1行呼ぶだけで、Step 3 と同じように答えが返ってくること。
+
+# COMMAND ----------
+
+# DBTITLE 1,関数にまとめる
+def chat_with_model(messages: list, max_new_tokens: int = 100, temperature: float = 0.7) -> str:
+    """メッセージのリストを受け取り、モデルの答え（文章）を返す。中身は Step 3 の 3-2〜3-4 と同じ"""
+    inputs = tokenizer.apply_chat_template(
+        messages,
+        add_generation_prompt=True,
+        tokenize=True,
+        return_dict=True,
+        return_tensors="pt",
+    ).to(model.device)
+
+    with torch.no_grad():
+        outputs = model.generate(
+            **inputs,
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            do_sample=True if temperature > 0 else False,   # temperature が 0 なら、いちばん確率の高いトークンを選ぶ
+            top_p=0.9,
+            pad_token_id=tokenizer.eos_token_id,
+        )
+
+    generated_ids = outputs[0][inputs["input_ids"].shape[-1]:]
+    return tokenizer.decode(generated_ids, skip_special_tokens=True)
+
+# 試しに呼んでみる
+print(chat_with_model([{"role": "user", "content": "日本の最も北にある都道府県は？"}], max_new_tokens=150))
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### 💡 pipeline と、自分で書く方法の使い分け
+# MAGIC - **pipeline**：手軽に試すとき。数行で動く
+# MAGIC - **自分で書く（Step 3・4）**：目印の付け方や、生成の細かい設定を変えたいとき。何が起きているかも分かる
+# MAGIC
+# MAGIC ここから先は、Step 4 で作った `chat_with_model` 関数を使います。
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Step 5: 会話の続きを話させる（マルチターン会話）
 # MAGIC
 # MAGIC **やること**: 3回続けて質問します。2回目の「それでは、欠点は何ですか？」の「それ」が何を指すかは、1回目の会話を見ないと分かりません。
 # MAGIC
@@ -362,7 +451,7 @@ print("\n" + "=" * 60)
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 5: いろいろな仕事をさせてみる
+# MAGIC ## Step 6: いろいろな仕事をさせてみる
 # MAGIC
 # MAGIC **やること**: 同じモデルに、質問応答・要約・感情の分類・システムプロンプト（役割の指示）の4種類の仕事をさせます。
 # MAGIC
@@ -483,7 +572,7 @@ print(response_without_system)
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 6: 速さとメモリを測る
+# MAGIC ## Step 7: 速さとメモリを測る
 # MAGIC
 # MAGIC **やること**: 同じ質問を5回答えさせて、1回あたりにかかる時間を測ります。また、GPU のメモリをどれくらい使っているかを表示します。
 # MAGIC
@@ -549,7 +638,7 @@ else:
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 7: 複数の質問をまとめて処理する（バッチ推論）
+# MAGIC ## Step 8: 複数の質問をまとめて処理する（バッチ推論）
 # MAGIC
 # MAGIC **やること**: 3つの質問を1回の処理でまとめて答えさせます。これを**バッチ推論**と呼びます。
 # MAGIC GPU は同じ計算を同時にたくさん行うのが得意なので、1つずつ処理するより全体の時間が短くなります。
@@ -557,7 +646,7 @@ else:
 # MAGIC **注意点（パディング）**: まとめて処理するには、長さの違う質問をそろえる必要があります。短い質問の空いたところを埋める詰め物を**パディング**と呼びます。
 # MAGIC LLM は最後のトークンの続きを生成するので、パディングは質問の**左側（前）**に入れます。右側に入れると、詰め物の後ろに続きを書こうとして、正しく生成できません。
 # MAGIC
-# MAGIC **見るところ**: 3つの質問それぞれに、ちゃんと答えが返っていること。「1プロンプトあたり」の時間を、Step 6 の1回あたりの時間と比べてみてください。
+# MAGIC **見るところ**: 3つの質問それぞれに、ちゃんと答えが返っていること。「1プロンプトあたり」の時間を、Step 7 の1回あたりの時間と比べてみてください。
 
 # COMMAND ----------
 

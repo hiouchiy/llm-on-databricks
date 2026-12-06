@@ -75,10 +75,17 @@
 # MAGIC %md
 # MAGIC ## 準備 2: 使うモデルを選び、回答を取り出す関数を用意する
 # MAGIC
-# MAGIC 次の3つのセルで、これから使う道具をそろえます。
-# MAGIC - **モデルの選択**: 表のモデルからランダムに1つ選び、`MODEL_NAME` という名前で覚えておきます。選ばれたモデル名が表示されます
+# MAGIC 次の2つのセルで、これから使う道具をそろえます。
+# MAGIC - **モデルの選択**: 表のモデルからランダムに1つ選び、`MODEL_NAME` という名前で覚えておきます。`MODEL_NAME = ...` のように、`=` で名前を付けて値を覚えておいたものを **変数** と呼びます。選ばれたモデル名が表示されます
 # MAGIC - **回答テキストを取り出す関数**: LLM から返ってくるデータには、回答の文章のほかに、使ったトークン数などの情報も入っています。その中から回答の文章だけを取り出す `get_text` という関数を作ります。**関数**とは、決まった処理をひとまとめにして名前を付けたもので、名前を書くだけで何度でも同じ処理を使えます。推論モデルの一部は「考えた内容」と「回答」を分けて返すので、どちらの形でも回答だけを取り出せるようにしています
-# MAGIC - **MLflow トレースの有効化**: LLM に何を送り、何が返ってきたかを自動で記録する設定です。記録は、各セルの結果の下に出る「トレース」の欄から見られます
+# MAGIC
+# MAGIC 関数は、次の形で作ります。`def` の行の下にある、行の頭を字下げした部分が、関数の中身です。`return` の後ろに書いた値が、関数の結果として返ってきます。
+# MAGIC ```python
+# MAGIC def 関数の名前(引数):
+# MAGIC     処理
+# MAGIC     return 結果
+# MAGIC ```
+# MAGIC **引数**は、関数に渡す値です。たとえば `get_text(response)` と書くと、`response` を渡して `get_text` の処理を動かし、回答の文章を受け取れます。`get_text` の中身のコードは、読み飛ばしてかまいません。
 
 # COMMAND ----------
 
@@ -116,16 +123,6 @@ def get_text(response):
 
 # COMMAND ----------
 
-# DBTITLE 1,MLflow トレースの有効化
-import mlflow
-
-# MLflow は、AI の開発で実験や結果を記録するためのツール。
-# 次の1行で、LLM の呼び出しを自動で記録する（記録したものを「トレース」と呼ぶ）。
-# 各セルの結果の下に出る「トレース」の欄から、LLM に何を送り何が返ったかを確認できる。
-mlflow.openai.autolog()
-
-# COMMAND ----------
-
 # MAGIC %md
 # MAGIC ## Step 1: LLM に質問してみる
 # MAGIC
@@ -133,7 +130,7 @@ mlflow.openai.autolog()
 # MAGIC
 # MAGIC **なぜやるか**: これから先の Step は、すべてこの「質問を送って、回答を受け取る」形を少しずつ変えたものです。まずは基本の形を見ておきます。
 # MAGIC
-# MAGIC **見るところ**: 「【LLMの回答】」の下に、回答の文章が表示されます。セルの下に出る「トレース」も開いて、送ったメッセージと返ってきた回答が記録されていることを確かめてください。
+# MAGIC **見るところ**: 「【LLMの回答】」の下に、回答の文章が表示されます。
 
 # COMMAND ----------
 
@@ -158,7 +155,7 @@ response = openai_client.chat.completions.create(
     reasoning_effort="low"  # 推論モデルが考える量（low = 少なめ）。推論モデルでないモデルでは無視される
 )
 
-# 質問と回答を表示する
+# 質問と回答を表示する（"=" * 60 は「=」を60個並べた区切り線）
 print("=" * 60)
 print("【質問】")
 print("機械学習とは何ですか？3文で簡潔に説明してください。")
@@ -170,12 +167,44 @@ print("=" * 60)
 
 # MAGIC %md
 # MAGIC ### 💡 ポイント: 質問を送るときに指定しているもの
+# MAGIC `openai_client.chat.completions.create(...)` が、LLM に質問を送る命令です。カッコの中に、`model=MODEL_NAME` のように `名前=値` の形で、送る内容を並べています。このように名前を付けて渡す引数を **キーワード引数** と呼びます。
 # MAGIC - `model`: 使うモデルのエンドポイント名です
-# MAGIC - `messages`: LLM に送るメッセージの一覧です。1つ1つのメッセージに、誰の発言か（`role`）と、その内容（`content`）を書きます。`user` は利用者、つまりあなたの発言という意味です
+# MAGIC - `messages`: LLM に送るメッセージの一覧です。`[ ]` で囲んだものは **リスト** といい、複数の値を順番に並べて入れておけます。`{ }` で囲んだものは **辞書** といい、`"role": "user"` のように「項目名: 値」の組を入れておけます。ここでは、1つのメッセージを1つの辞書で書き、それをリストに入れています。辞書の `role` は誰の発言か、`content` はその内容です。`user` は利用者、つまりあなたの発言という意味です
 # MAGIC - `max_tokens`: 回答の長さの上限です。**トークン**は、LLM が文章を扱うときの最小単位で、日本語ではモデルによって違いますが、おおよそ1〜2文字が1トークンになります。推論モデルでは、考えている途中の文章もこの上限に含まれるので、余裕をもって大きめに指定します
 # MAGIC - `temperature`: 回答のばらつき具合です。0 に近いほど毎回同じような回答になり、大きいほど毎回違う回答になります（Step 3 で試します）
 # MAGIC - `reasoning_effort`: 推論モデルがどのくらい考えるかです（Step 5 で試します）
-# MAGIC - セルの下の **トレース** を開くと、送ったメッセージ、返ってきた回答、かかった時間、使ったトークン数を確認できます
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### やり取りを記録する（MLflow トレース）
+# MAGIC
+# MAGIC **やること**: MLflow というツールで、LLM とのやり取りを自動で記録する設定をします。そのあと、Step 1 と同じ質問をもう一度送ります。
+# MAGIC
+# MAGIC **なぜやるか**: 画面に表示したのは回答の文章だけですが、実際には、送ったメッセージ、かかった時間、使ったトークン数なども一緒にやり取りされています。記録しておくと、あとからそれを確かめられます。この設定は一度すれば、この先の Step でも記録が自動で残ります。
+# MAGIC
+# MAGIC **見るところ**: セルの結果の下に出る「トレース」の欄を開き、送ったメッセージ、返ってきた回答、かかった時間、使ったトークン数が記録されていること。
+
+# COMMAND ----------
+
+# DBTITLE 1,MLflow トレースの有効化
+import mlflow
+
+# MLflow は、AI の開発で実験や結果を記録するためのツール。
+# 次の1行で、LLM の呼び出しを自動で記録する（記録したものを「トレース」と呼ぶ）
+mlflow.openai.autolog()
+
+# Step 1 と同じ質問を、もう一度送る（今度は記録が残る）。
+# messages は、Step 1 のように複数の行に分けても、このように1行で書いても同じ意味になる
+response = openai_client.chat.completions.create(
+    model=MODEL_NAME,
+    messages=[{"role": "user", "content": "機械学習とは何ですか？3文で簡潔に説明してください。"}],
+    max_tokens=1000,
+    temperature=0.7,
+    reasoning_effort="low",
+)
+print(get_text(response))
+print("\n↓ このセルの結果の下にある「トレース」を開いてみてください")
 
 # COMMAND ----------
 
@@ -349,6 +378,15 @@ print("\n" + "=" * 60 + "\n")
 # MAGIC **この Step でやること**: 「『機械学習』を一言で表現してください」という同じ質問を、Temperature 0.0 と 1.5 で3回ずつ送ります。
 # MAGIC
 # MAGIC **見るところ**: 0.0 の3回は回答がそろっているか、1.5 の3回はばらばらになるか。モデルによっては、0.0 でも少し違う回答になることがあります。
+# MAGIC
+# MAGIC **コードの読み方**: 同じ質問を3回送るために、`for` という書き方を使います。
+# MAGIC ```python
+# MAGIC for i in range(3):
+# MAGIC     （字下げした行）
+# MAGIC ```
+# MAGIC `range(3)` は 0, 1, 2 の3つの数を順に作ります。`for` は、その数を1つずつ `i` に入れながら、字下げした行を3回くり返します。
+# MAGIC
+# MAGIC また、`f"試行 {i+1}: ..."` のように、文字の前に `f` を付けると、`{ }` の中に書いた変数や計算の結果を、文字の中に埋め込めます（**f-string** と呼びます）。`i` は 0 から始まるので、`i+1` として「試行 1」から表示しています。
 
 # COMMAND ----------
 
@@ -404,18 +442,123 @@ for i in range(3):
 # MAGIC %md
 # MAGIC ## Step 4: 会話の流れを伝えて、続けて質問する（マルチターン会話）
 # MAGIC
-# MAGIC **マルチターン会話**とは、何往復も続けてやり取りする会話のことです。実は、LLM 自体は前のやり取りを覚えていません。毎回、それまでの会話をすべて `messages` に入れて送り直すことで、話の流れを踏まえて答えています。
+# MAGIC **マルチターン会話**とは、何往復も続けてやり取りする会話のことです。
 # MAGIC
-# MAGIC **この Step でやること**: 会話の履歴を `conversation_history` という**リスト**（複数のデータを順番に入れておく入れ物）にためながら、3回続けて質問します。2回目と3回目は「それ」「その欠点」のように、前の話を指す言葉で質問します。質問を渡すと、履歴に追加して LLM に送り、回答も履歴に追加して返す `chat` という関数を作って使います。
+# MAGIC **この Step でやること**:
+# MAGIC 1. 前の話を指す「それでは、欠点は何ですか？」という質問を、いきなり送ってみます（4-1）
+# MAGIC 2. 1回目の質問と回答を **会話の履歴** としてためておき、そのあとで「それ」を使って質問します（4-2）
+# MAGIC 3. 履歴をためながら質問する手順を `chat` という関数にまとめ、3回続けて質問します（4-3）
 # MAGIC
-# MAGIC **見るところ**: 2回目の「それ」、3回目の「その欠点」が何を指しているかを、LLM が正しく受け取って答えているか。
+# MAGIC **なぜやるか**: LLM 自体は、前のやり取りを覚えていません。どうすれば話の流れを踏まえて答えてもらえるのかを、順に確かめます。
+# MAGIC
+# MAGIC **見るところ**: 4-1 では「それ」が何を指すのか分からず、聞き返したり、見当違いの答えになったりすること。4-2・4-3 では「それ」「その欠点」が前の話を指していると分かったうえで答えていること。
 # MAGIC
 # MAGIC （**決定木**とは、「はい／いいえ」で答えられる質問を枝分かれさせていき、答えを出す機械学習の手法の1つです）
 
 # COMMAND ----------
 
-# DBTITLE 1,会話履歴を保持した対話
-# 会話履歴を保存するリスト
+# MAGIC %md
+# MAGIC ### 4-1: 前の話を指す質問を、いきなり送る
+
+# COMMAND ----------
+
+# DBTITLE 1,4-1: 履歴なしで「それ」を使って質問する
+# まだ何の話もしていないのに、「それ」を使って質問する
+response = openai_client.chat.completions.create(
+    model=MODEL_NAME,
+    messages=[
+        {"role": "system", "content": "あなたはデータサイエンスの教師です。学生の質問に丁寧に答えてください。"},
+        {"role": "user", "content": "それでは、欠点は何ですか？"},
+    ],
+    max_tokens=1000,
+    temperature=0.7,
+    reasoning_effort="low",
+)
+print("ユーザー: それでは、欠点は何ですか？")
+print(f"アシスタント: {get_text(response)}")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC LLM は、前に何を話したかを知らないので、「何の欠点か」が分かりません。話の流れを踏まえて答えてもらうには、それまでの会話をすべて `messages` に入れて、毎回送り直します。
+# MAGIC
+# MAGIC ### 4-2: 会話の履歴をためて、続けて質問する
+# MAGIC
+# MAGIC 会話の履歴は、`messages` に渡すのと同じリストです。ここでは `conversation_history` という名前にします。リストの最後に値を1つ足すには、`conversation_history.append(足すもの)` と書きます。
+# MAGIC
+# MAGIC 1回の質問ごとに、次の3つを行います。
+# MAGIC 1. 質問を、`user` の発言として履歴に足す
+# MAGIC 2. 履歴をまるごと LLM に送る
+# MAGIC 3. 返ってきた回答を、`assistant`（AI 側）の発言として履歴に足す
+
+# COMMAND ----------
+
+# DBTITLE 1,4-2: 1回目の質問（履歴をためる）
+# 会話の履歴を入れておくリスト。最初はシステムプロンプトだけ
+conversation_history = [
+    {"role": "system", "content": "あなたはデータサイエンスの教師です。学生の質問に丁寧に答えてください。"}
+]
+
+# 1. 質問を履歴に足す
+conversation_history.append({"role": "user", "content": "決定木アルゴリズムの利点を教えてください"})
+
+# 2. 履歴をまるごと送る
+response = openai_client.chat.completions.create(
+    model=MODEL_NAME,
+    messages=conversation_history,
+    max_tokens=1000,
+    temperature=0.7,
+    reasoning_effort="low",
+)
+answer = get_text(response)
+
+# 3. 回答を履歴に足す
+conversation_history.append({"role": "assistant", "content": answer})
+
+print("ユーザー: 決定木アルゴリズムの利点を教えてください")
+print(f"アシスタント: {answer}")
+
+# COMMAND ----------
+
+# DBTITLE 1,4-2: 2回目の質問（「それ」を使う）
+# 1〜3 を、もう一度行う。履歴には、1回目の質問と回答が入っている
+conversation_history.append({"role": "user", "content": "それでは、欠点は何ですか？"})
+
+response = openai_client.chat.completions.create(
+    model=MODEL_NAME,
+    messages=conversation_history,
+    max_tokens=1000,
+    temperature=0.7,
+    reasoning_effort="low",
+)
+answer = get_text(response)
+
+conversation_history.append({"role": "assistant", "content": answer})
+
+print("ユーザー: それでは、欠点は何ですか？")
+print(f"アシスタント: {answer}")
+
+# いま履歴に入っている発言を、順番に表示する。
+# message["role"] は、辞書 message から「role」の値を取り出す書き方
+print("\n【いまの履歴に入っている発言の順番】")
+for message in conversation_history:
+    print(message["role"])
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC 履歴が `system → user → assistant → user → assistant` の順に伸びていきます。2回目に送ったのは、2回目の質問だけではなく、この履歴のすべてです。
+# MAGIC
+# MAGIC ### 4-3: 同じ手順を関数にまとめる
+# MAGIC
+# MAGIC 4-2 では、「質問を履歴に足す → 履歴を送る → 回答を履歴に足す」を、2回とも同じように書きました。何度も使う手順は、関数にまとめると、`chat("質問")` の1行で呼べるようになります。
+# MAGIC
+# MAGIC 次のセルでは、履歴を最初から作り直し、`chat` を使って3回続けて質問します。
+
+# COMMAND ----------
+
+# DBTITLE 1,4-3: 会話履歴を保持した対話
+# 会話履歴を、最初から作り直す
 conversation_history = [
     {
         "role": "system",
@@ -424,14 +567,14 @@ conversation_history = [
 ]
 
 def chat(user_message):
-    """これまでの会話（履歴）に質問を追加して LLM に送り、回答も履歴に追加して返す関数"""
-    # 利用者の質問を履歴に追加する
+    """これまでの会話（履歴）に質問を追加して LLM に送り、回答も履歴に追加して返す関数（4-2 の 1〜3 と同じ手順）"""
+    # 1. 利用者の質問を履歴に追加する
     conversation_history.append({
         "role": "user",
         "content": user_message
     })
-    
-    # これまでの履歴をすべて LLM に送る
+
+    # 2. これまでの履歴をすべて LLM に送る
     response = openai_client.chat.completions.create(
         model=MODEL_NAME,
         messages=conversation_history,
@@ -439,14 +582,14 @@ def chat(user_message):
         temperature=0.7,
         reasoning_effort="low"  # 推論モデルが考える量（low = 少なめ）。推論モデルでないモデルでは無視される
     )
-    
-    # LLM の回答を、assistant（AI 側）の発言として履歴に追加する
+
+    # 3. LLM の回答を、assistant（AI 側）の発言として履歴に追加する
     assistant_message = get_text(response)
     conversation_history.append({
         "role": "assistant",
         "content": assistant_message
     })
-    
+
     return assistant_message
 
 # 3回続けて質問する
@@ -476,6 +619,7 @@ print("=" * 60)
 
 # MAGIC %md
 # MAGIC ### 💡 観察ポイント
+# MAGIC - 4-1 のように履歴を送らないと、「それ」が何を指すのか LLM には分かりません
 # MAGIC - 2回目の「それ」を「決定木」のことだと受け取って、欠点を答えています
 # MAGIC - 3回目の「その欠点」も、2回目の回答の内容を受けて答えています
 # MAGIC - これは LLM が覚えているからではなく、毎回これまでの会話を全部送っているからです。そのため、会話が長くなるほど送る量が増え、時間と料金も増えていきます
@@ -490,6 +634,11 @@ print("=" * 60)
 # MAGIC **この Step でやること**: 同じ算数の問題を、`low` と `high` で解かせて比べます。最初に選ばれたモデルに関係なく、ここでは推論モデルの `databricks-gpt-oss-20b` を使います。
 # MAGIC
 # MAGIC **見るところ**: かかった秒数、出力トークン数、「思考の冒頭」に表示される考えている途中の文章、そして回答が正しいか（正解は 53）。考えている途中の文章は、英語になることがあります。
+# MAGIC
+# MAGIC **コードの読み方**:
+# MAGIC - `for effort in ["low", "high"]:` は、リストの中身を1つずつ `effort` に入れて、2回くり返します（Step 3 の `for` と同じ形です）
+# MAGIC - `time.time()` は、いまの時刻を秒で表した数です。送る前と後の差を取って、かかった秒数を測っています
+# MAGIC - `{elapsed:.1f}` は、数を小数点以下1けたで表示する書き方です。`thinking[:200]` は、文字の先頭から200文字だけを取り出します
 
 # COMMAND ----------
 

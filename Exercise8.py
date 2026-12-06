@@ -44,6 +44,11 @@
 # MAGIC
 # MAGIC 途中で `ERROR: pip's dependency resolver ...` という赤い文字が出ることがありますが、上の `--no-deps` による想定どおりの表示なので、そのまま進めて大丈夫です。
 # MAGIC
+# MAGIC コードの読み方:
+# MAGIC - `shutil.which("nvidia-smi")`: GPU の状態を表示する命令 `nvidia-smi` があるかを調べる。あれば GPU のあるコンピューターなので、`HAS_GPU` が `True`（はい）になる
+# MAGIC - `def pip(*args):`: ライブラリを入れる命令 `pip install` を、短く書けるようにした関数。`*args` は、渡したものを何個でもまとめて受け取る書き方
+# MAGIC - `if not HAS_GPU:`: GPU がない（CPU だけの）ときだけ、字下げした行を実行する
+# MAGIC
 # MAGIC インストールが終わると Python が再起動します。再起動後は、次のセルから続けてください。
 
 # COMMAND ----------
@@ -78,6 +83,13 @@ print("GPU あり" if HAS_GPU else "GPU なし（CPU で実行します）")
 # MAGIC - CPU の場合は、重みを約4ビットに圧縮した **GGUF** という形式のファイルを使います。CPU とメモリだけで動かすための工夫です
 # MAGIC
 # MAGIC `REVISION` は、Hugging Face 上のモデルの「どの版を使うか」を固定するための番号です。後からモデルが更新されても、同じ結果を再現できます。
+# MAGIC
+# MAGIC コードの読み方:
+# MAGIC - `if HAS_GPU:` の下が GPU のとき、`else:` の下が CPU のときに実行される部分です。Python が再起動して前の変数が消えたので、`HAS_GPU` はもう一度調べ直しています
+# MAGIC - どちらの場合も、判断に使う部品を `backend` という同じ名前で読み込みます。そのため、この後のセルは CPU でも GPU でも同じコードで動きます
+# MAGIC - 最後に、1回だけ試しに判断させています（ウォームアップ）。1回目の計算には準備の時間が含まれるので、この後の時間の測定に入らないようにするためです
+# MAGIC
+# MAGIC **見るところ**: 「準備ができました」と表示されること。CPU の場合はモデルのダウンロードを含めて数分かかります。
 
 # COMMAND ----------
 
@@ -113,18 +125,77 @@ print("準備ができました")
 # MAGIC %md
 # MAGIC ## Step 2: 判断を1つ頼んでみる
 # MAGIC
-# MAGIC SemIf には、次の4つを渡します。
+# MAGIC SemIf には、判断してほしい内容を **辞書**（`{"名前": 値, ...}` の形で、名前と値の組をまとめたもの）にして渡します。辞書には次の4つを入れます。
 # MAGIC
 # MAGIC | 項目 | 意味 | 例 |
 # MAGIC |---|---|---|
+# MAGIC | `id` | この判断の名前（何でもよい） | `"route-1"` |
 # MAGIC | `state` | 判断の材料になる情報（状況） | お客様からの問い合わせ文 |
 # MAGIC | `question` | 何を判断してほしいか | 「どの窓口が対応すべきか？」 |
-# MAGIC | `options` | 選択肢。`id`（プログラムで使う名前）と `description`（LLM に見せる説明）の組 | 経理／サポート／営業 |
-# MAGIC | `id` | この判断の名前（何でもよい） | `"route-1"` |
+# MAGIC | `options` | 選択肢のリスト。1つの選択肢は、`id`（プログラムで使う名前）と `description`（LLM に見せる説明）の組 | 経理／サポート／営業 |
 # MAGIC
-# MAGIC 返ってくるのは、選択肢ごとの確率です。合計は 1（100%）になります。
+# MAGIC まずは関数などを使わず、辞書を手で書いて `backend.score` に渡します。
 # MAGIC
 # MAGIC 1回の判断にかかる時間は、GPU（A10）なら 0.1 秒ほど、CPU なら 30 秒ほどです（2026年12月に Free Edition で測定）。CPU の場合は、セルの実行が終わるまで少し待ってください。
+# MAGIC
+# MAGIC **見るところ**: 結果として返ってきた辞書の、項目の名前の一覧。
+
+# COMMAND ----------
+
+# DBTITLE 1,判断を1つ頼む（辞書を手で書く）
+inquiry = "先月分の請求書の金額が、契約したプランの料金より高くなっています。内訳を確認してもらえますか。"
+
+row = {
+    "id": "route-1",
+    "state": inquiry,
+    "question": "この問い合わせは、どの窓口が対応すべきですか？",
+    "options": [
+        {"id": "billing", "description": "料金・請求・支払いの窓口"},
+        {"id": "support", "description": "製品の使い方や不具合の窓口"},
+        {"id": "sales", "description": "新規契約やプラン変更の相談窓口"},
+    ],
+}
+result = backend.score(model, tokenizer, row, metadata)
+print("返ってきた項目:", list(result.keys()))
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC 返ってきた `result` も辞書です。この中で、まず見るのは次の2つです。
+# MAGIC
+# MAGIC - `result["option_ids"]`: 選択肢の名前のリスト（`billing`、`support`、`sales`）
+# MAGIC - `result["probabilities"]`: それぞれの選択肢の確率のリスト。同じ順番に並んでいて、合計は 1（100%）になる
+# MAGIC
+# MAGIC 次のセルでは、`zip` で2つのリストを先頭から1つずつ組にして、名前と確率を並べて表示します。`{p:.1%}` は「パーセントで、小数第1位まで表示する」という書き方です。
+# MAGIC
+# MAGIC **見るところ**: `billing` の確率が 100% 近くになっていること。
+
+# COMMAND ----------
+
+# DBTITLE 1,選択肢ごとの確率を見る
+for key, p in zip(result["option_ids"], result["probabilities"]):
+    print(f"{key:<10} {p:.1%}")
+print(f"かかった時間: {result['total_seconds']:.2f}秒")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### 何度も使うので、関数にまとめる
+# MAGIC
+# MAGIC この後は、問い合わせや選択肢を変えて何度も判断を頼みます。そのたびに辞書を書き、結果を表示するのは手間なので、`decide` という **関数** にまとめます。
+# MAGIC 関数は、「材料（引数）を渡すと、決まった手順を実行して結果を返す」ひとまとまりの処理で、`def 関数名(引数):` で作ります。
+# MAGIC
+# MAGIC `decide` では、選択肢を `{"billing": "料金・請求・支払いの窓口", ...}` のような短い辞書で渡せるようにして、中で SemIf 用の形に組み立て直します。中で使っている書き方は次のとおりです。
+# MAGIC
+# MAGIC | 書き方 | 意味 |
+# MAGIC |---|---|
+# MAGIC | `[{"id": key, "description": desc} for key, desc in options.items()]` | 選択肢の辞書から組を1つずつ取り出し、SemIf 用の形のリストを作る（**内包表記**） |
+# MAGIC | `dict(zip(名前のリスト, 確率のリスト))` | 2つのリストを組にして、`{"billing": 0.99, ...}` のような辞書にする |
+# MAGIC | `max(probs, key=probs.get)` | 確率がいちばん大きい選択肢の名前を取り出す |
+# MAGIC | `sorted(..., key=lambda kv: -kv[1])` | 確率の大きい順に並べ替える。`lambda` は、その場で使う小さな関数の書き方 |
+# MAGIC | `"■" * round(p * 30)` | 確率に合わせた長さの棒を作る（100% なら 30 個） |
+# MAGIC
+# MAGIC **見るところ**: 関数で同じ問い合わせを判断して、上のセルと同じ確率になること。
 
 # COMMAND ----------
 
@@ -138,10 +209,10 @@ def decide(state, question, options, name="q"):
         "options": [{"id": key, "description": desc} for key, desc in options.items()],
     }
     result = backend.score(model, tokenizer, row, metadata)
-    probs = dict(zip(result["option_ids"], result["probabilities"]))
-    best = max(probs, key=probs.get)
+    probs = dict(zip(result["option_ids"], result["probabilities"]))  # {"billing": 0.99, ...} の形にする
+    best = max(probs, key=probs.get)                                   # いちばん確率が高い選択肢
     print(f"問い: {question}")
-    for key, p in sorted(probs.items(), key=lambda kv: -kv[1]):
+    for key, p in sorted(probs.items(), key=lambda kv: -kv[1]):       # 確率の大きい順に表示する
         bar = "■" * round(p * 30)
         print(f"  {key:<14} {p:6.1%} {bar}")
     print(f"→ 一番確率が高いのは「{best}」（{result['total_seconds']:.2f}秒）\n")
@@ -151,9 +222,7 @@ print("✅ 準備ができました")
 
 # COMMAND ----------
 
-# DBTITLE 1,問い合わせをどの窓口に回すか
-inquiry = "先月分の請求書の金額が、契約したプランの料金より高くなっています。内訳を確認してもらえますか。"
-
+# DBTITLE 1,関数で同じ問い合わせを判断する
 r = decide(
     state=inquiry,
     question="この問い合わせは、どの窓口が対応すべきですか？",
@@ -206,6 +275,10 @@ r_mixed = decide(
 # MAGIC | はい／いいえ | 2択で判断する | 「料金に関する問い合わせか？」 |
 # MAGIC | 選択 | 複数の中から1つ選ぶ | 「どの窓口か？」（Step 2 で試したもの） |
 # MAGIC | 段階評価 | 順番のある段階から選ぶ | 「急ぎの度合いは？ 低・中・高」 |
+# MAGIC
+# MAGIC 段階評価のセルでは、確率から「緊急度の点数」も計算します。低・中・高に 1・2・3 点を付け、それぞれの点数に確率を掛けて足し合わせます（**期待値**）。
+# MAGIC たとえば 低 10%・中 20%・高 70% なら、1×0.1 + 2×0.2 + 3×0.7 = 2.6 点です。
+# MAGIC コードの `sum(points[k] * p for k, p in ...)` は、選択肢ごとに「点数 × 確率」を計算して、全部を足し合わせるという意味です。
 
 # COMMAND ----------
 
@@ -246,7 +319,17 @@ print(f"緊急度の点数（1=低 〜 3=高）: {expected:.2f}")
 # MAGIC SemIf が返した結果には、確率になる前の数値（`option_logits`）も入っています。
 # MAGIC これは LLM が「次のトークン」の候補ごとに出したスコアのうち、選択肢の記号（A、B、C…）の部分だけを取り出したものです。
 # MAGIC
-# MAGIC このスコアを **softmax** という計算で確率に変えます。softmax は、スコアをそれぞれ e（約 2.718）の累乗にし、合計が 1 になるように割る計算です。スコアの差が大きいほど、確率の差も大きくなります。
+# MAGIC このスコアを **softmax** という計算で確率に変えます。手順は次の3つです。
+# MAGIC
+# MAGIC 1. それぞれのスコアを、e（約 2.718）の累乗にする（`math.exp`）。どんなスコアも正の数になる
+# MAGIC 2. 1 の数をすべて足す
+# MAGIC 3. 1 の数を、それぞれ 2 の合計で割る。これで、合計が 1 の確率になる
+# MAGIC
+# MAGIC たとえばスコアが A=2、B=1、C=0 なら、e² ≒ 7.39、e¹ ≒ 2.72、e⁰ = 1 で、合計は 11.11 です。確率は A が 7.39 ÷ 11.11 ≒ 67%、B が 24%、C が 9% になります。スコアの差が大きいほど、確率の差も大きくなります。
+# MAGIC
+# MAGIC コードでは、累乗する前に、いちばん大きいスコアを全部から引いています。スコアが大きいと e の累乗が大きくなりすぎて計算できなくなるためです。全部から同じ数を引いても、割ったあとの確率は変わりません。
+# MAGIC
+# MAGIC **見るところ**: 「自分で計算した確率」と「SemIf の確率」の列が同じ値になること。
 
 # COMMAND ----------
 
