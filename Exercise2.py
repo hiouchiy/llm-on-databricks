@@ -4,6 +4,7 @@
 # MAGIC
 # MAGIC ## このノートブックで学ぶこと
 # MAGIC - LLM の回答を、自由な文章ではなく、あらかじめ決めた形（JSON）で受け取る方法（Structured Output）
+# MAGIC   - 「プロンプトで頼むだけ」→「JSON スキーマを手で書く」→「Pydantic で書く」の順に、何が困って何が解決するのかを確かめます
 # MAGIC - 商品レビューのような自由な文章から、評価の点数や良い点・悪い点を取り出し、集計できる表にする方法
 # MAGIC - SQL の **AI 関数** を使って、テーブルに入った大量のデータをまとめて LLM で処理する方法
 # MAGIC
@@ -15,7 +16,7 @@
 # MAGIC ## はじめに押さえておく言葉
 # MAGIC - **JSON**: データを「項目名: 値」の組み合わせで書き表す書式です。例: `{"product_name": "イヤホン", "rating": 5}`。多くのプログラムやサービスがデータのやり取りに使っています
 # MAGIC - **JSON スキーマ**: JSON にどんな項目があり、それぞれにどんな種類の値（文字、整数、はい／いいえ など）が入るかを定めた「型紙」です
-# MAGIC - **Pydantic**: Python で、この型紙を分かりやすく書くためのライブラリです。型紙を書くと、JSON スキーマに自動で変換できます
+# MAGIC - **Pydantic**: Python で、この型紙を分かりやすく書くためのライブラリです。型紙を書くと、JSON スキーマに自動で変換できます（Step 3 で使います）
 # MAGIC - **テーブル**: 行と列でできた表の形のデータです。Excel のシートのようなものだと考えてください
 # MAGIC - **SQL**: テーブルのデータを取り出したり集計したりするための言語です
 # MAGIC
@@ -86,33 +87,16 @@ print("✅ クライアントの初期化が完了しました")
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 1: 簡単な型紙で、レビューから3つの項目を取り出す
+# MAGIC ## Step 1: まずは、プロンプトで「JSON で答えて」と頼んでみる
 # MAGIC
-# MAGIC **この Step でやること**:
-# MAGIC 1. Pydantic で型紙を書きます。項目は、製品名（`product_name`、文字）、評価（`rating`、整数）、感情（`sentiment`、`positive` / `negative` / `neutral` のどれか）の3つです
-# MAGIC 2. 1件のレビューの文章を用意します
-# MAGIC 3. `response_format` に型紙を渡して LLM を呼び出し、型紙どおりの JSON で答えさせます
+# MAGIC **この Step でやること**: いちばん素朴なやり方として、プロンプト（LLM への指示の文章）の中で「JSON で答えて」と頼みます。同じ頼み方を3つのモデルに送り、返ってきた文章をそのまま見比べます。
 # MAGIC
-# MAGIC **なぜやるか**: 型紙を渡すだけで、自由な文章から決まった項目を取り出せることを確かめます。
+# MAGIC **なぜやるか**: 「文章で頼むだけで十分では？」と思うかもしれません。実際に試して、プログラムで使うには何が困るのかを確かめます。
 # MAGIC
-# MAGIC **見るところ**: 最初のセルに表示される「定義した JSON スキーマ」が、Pydantic で書いた型紙を変換したものです。最後のセルの「抽出された構造化データ」が、型紙どおりの3つの項目だけになっていることを確かめてください。
-# MAGIC
-# MAGIC （Pydantic の型紙は `class 名前(BaseModel):` という書き方で作ります。**クラス**とは、データの形をまとめて定義するための Python の仕組みです。`Field(description=...)` に書いた説明は、LLM が各項目に何を入れればよいかを判断する手がかりになります）
-
-# COMMAND ----------
-
-# DBTITLE 1,Pydanticモデルの定義（制約なし版）
-class SimpleReview(BaseModel):
-    """1件のレビューから取り出す、簡単な項目の型紙"""
-    product_name: str = Field(description="製品名")
-    rating: int = Field(description="評価スコア（1から5の整数値、5が最高評価）")
-    sentiment: Literal["positive", "negative", "neutral"] = Field(
-        description="全体的な感情"
-    )
-
-# Pydantic の型紙を、LLM に渡す JSON スキーマに変換して表示する
-print("【定義したJSONスキーマ】")
-print(json.dumps(SimpleReview.model_json_schema(), indent=2, ensure_ascii=False))
+# MAGIC **見るところ**:
+# MAGIC - 返ってきた文章の前後に、説明文や ` ```json ` のような記号が付いていないか
+# MAGIC - 項目の名前（`製品名` か `product_name` か など）や、評価の書き方（`5` か `"5"` か `"星5つ"` か）がモデルによって違わないか
+# MAGIC - `json.loads`（JSON の文字列を Python のデータに変換する関数）が成功したか、失敗したか
 
 # COMMAND ----------
 
@@ -128,45 +112,186 @@ print(sample_review_1)
 
 # COMMAND ----------
 
-# DBTITLE 1,Structured Outputsで情報抽出
-response = client.chat.completions.create(
-    model=MODEL_NAME,
-    messages=[
-        {
-            "role": "system",
-            "content": """あなたは顧客レビューから情報を抽出する専門家です。以下のルールに従ってください：
-- ratingは必ず1から5の整数値で、1が最低、5が最高です
-- レビュー内容に基づいて正確に判定してください"""
-        },
-        {
-            "role": "user",
-            "content": f"以下のレビューから情報を抽出してください:\n\n{sample_review_1}"
-        }
-    ],
-    response_format={
-        "type": "json_schema",
-        "json_schema": {
-            "name": "simple_review",
-            "schema": SimpleReview.model_json_schema(),
-            "strict": True
-        }
-    },
-    temperature=0.0,
-    reasoning_effort="low"  # 推論モデルが考える量（low = 少なめ）。推論モデルでないモデルでは無視される
-)
+# DBTITLE 1,プロンプトで JSON を頼むだけ（3つのモデルで比べる）
+prompt_only = f"""次のレビューから、製品名・評価（1〜5）・感情を取り出して、JSON で答えてください。
 
-# 返ってきた JSON の文字列を、Python で扱えるデータに変換する（この変換をパースと呼ぶ）
-extracted_data = json.loads(get_text(response))
+レビュー:
+{sample_review_1}"""
 
-print("\n【抽出された構造化データ】")
-print(json.dumps(extracted_data, indent=2, ensure_ascii=False))
+for model in ["databricks-gemma-3-12b", "databricks-llama-4-maverick", "databricks-gpt-oss-20b"]:
+    response = client.chat.completions.create(
+        model=model,
+        messages=[{"role": "user", "content": prompt_only}],
+        max_tokens=1000,
+        reasoning_effort="low",
+    )
+    text = get_text(response)
+    print(f"===== {model} =====")
+    print(text)
+    try:
+        data = json.loads(text)          # そのまま Python のデータに変換できるか試す
+        print(f"→ json.loads 成功。項目名: {list(data.keys()) if isinstance(data, dict) else data}")
+    except json.JSONDecodeError as e:
+        print(f"→ json.loads 失敗（{e.msg}）。このままではプログラムで使えない")
+    print()
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 2: 詳しい型紙を作る
+# MAGIC ### 💡 プロンプトで頼むだけの課題
+# MAGIC - **形が保証されない**: 前後に説明文が付いたり、` ```json ` で囲まれたりして、`json.loads` が失敗することがある
+# MAGIC - **項目名や値の書き方がそろわない**: モデルや実行のたびに、`製品名` / `product_name`、`5` / `"5"` / `"星5つ"` のように変わる。プログラムは「どの名前で、どんな値が来るか」が決まっていないと使えない
+# MAGIC - プロンプトに書き方の見本を細かく書けば改善はするが、**必ず守られる保証はない**
 # MAGIC
-# MAGIC **この Step でやること**: Step 1 より項目の多い型紙を作り、3件のレビューを用意します。新しく増える項目は次のとおりです。
+# MAGIC 2026年12月に試したときは、3つのモデルとも答えを ` ```json ` で囲んで返したため、`json.loads` はすべて失敗しました。項目名も `製品名` / `product_name`、`sentiment` / `emotion` とそろわず、1件なのに一覧（`[ ]`）で返すモデルもありました。
+# MAGIC
+# MAGIC そこで次の Step では、「この形で答えなさい」という型紙を、プロンプトとは別に LLM に渡します。
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Step 2: JSON スキーマ（型紙）を手で書いて渡す
+# MAGIC
+# MAGIC **この Step でやること**: 答えの形を **JSON スキーマ** という書式で書き、`response_format` という引数で LLM に渡します。`"strict": True` を付けると、LLM はこの型紙を必ず守って答えます。
+# MAGIC
+# MAGIC JSON スキーマの読み方:
+# MAGIC - `"type": "object"`: 答えは「項目名: 値」の組の集まり（JSON のオブジェクト）
+# MAGIC - `"properties"`: 項目ごとの決まり。`product_name` は文字（`string`）、`rating` は整数（`integer`）、`sentiment` は3つの言葉のどれか（`enum`）
+# MAGIC - `"required"`: 必ず入れる項目
+# MAGIC - `"additionalProperties": False`: 型紙にない項目は入れない
+# MAGIC
+# MAGIC **見るところ**: どのモデルが選ばれても、同じ3つの項目名・同じ種類の値で返ってくること。`json.loads` もそのまま成功します。
+
+# COMMAND ----------
+
+# DBTITLE 1,JSON スキーマを手で書いて Structured Output
+review_schema = {
+    "type": "object",
+    "properties": {
+        "product_name": {"type": "string", "description": "製品名"},
+        "rating": {"type": "integer", "description": "評価スコア（1から5の整数値、5が最高評価）"},
+        "sentiment": {"type": "string", "enum": ["positive", "negative", "neutral"], "description": "全体的な感情"},
+    },
+    "required": ["product_name", "rating", "sentiment"],
+    "additionalProperties": False,
+}
+
+response = client.chat.completions.create(
+    model=MODEL_NAME,
+    messages=[
+        {"role": "system", "content": "あなたは顧客レビューから情報を抽出する専門家です。ratingは必ず1から5の整数値で、1が最低、5が最高です。"},
+        {"role": "user", "content": f"以下のレビューから情報を抽出してください:\n\n{sample_review_1}"},
+    ],
+    response_format={
+        "type": "json_schema",
+        "json_schema": {"name": "simple_review", "schema": review_schema, "strict": True},
+    },
+    temperature=0.0,
+    reasoning_effort="low",  # 推論モデルが考える量（low = 少なめ）。推論モデルでないモデルでは無視される
+)
+
+extracted_data = json.loads(get_text(response))  # 型紙どおりなので、そのまま変換できる
+print(f"【{MODEL_NAME} の答え】")
+print(json.dumps(extracted_data, indent=2, ensure_ascii=False))
+print("\n評価:", extracted_data["rating"], "（種類:", type(extracted_data["rating"]).__name__, "）")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### 💡 手書きの JSON スキーマの課題
+# MAGIC 形は必ずそろうようになりました。ただ、手で書くやり方には、まだ次の課題があります。
+# MAGIC - **長くて間違えやすい**: 3項目でもこれだけ書く必要がある。項目が増えたり、一覧や入れ子になったりすると、すぐに数十行になり、カッコやカンマの書き間違いも起きやすい
+# MAGIC - **受け取ったあとの点検は自分で書く**: 返ってくるのは「ただの辞書」。たとえば評価が 1〜5 の範囲に入っているか、といった点検は別にコードを書く必要がある
+# MAGIC - **型紙とプログラムが二重管理になる**: 型紙（JSON スキーマ）と、それを使うプログラムの両方に、同じ項目名を書くことになる
+# MAGIC
+# MAGIC これらをまとめて解決するのが、次の Step で使う **Pydantic** です。
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Step 3: Pydantic で型紙を書く
+# MAGIC
+# MAGIC **この Step でやること**: Pydantic という Python のライブラリで、Step 2 と同じ型紙を書きます。
+# MAGIC
+# MAGIC ```python
+# MAGIC class SimpleReview(BaseModel):
+# MAGIC     product_name: str            # 文字
+# MAGIC     rating: int                  # 整数
+# MAGIC     sentiment: Literal["positive", "negative", "neutral"]   # この3つのどれか
+# MAGIC ```
+# MAGIC
+# MAGIC `class 名前(BaseModel):` は、「この形のデータ」という型紙を作るための Python の書き方です（**クラス**と呼びます）。`BaseModel` を土台にすると、Pydantic が次のことを自動でやってくれます。
+# MAGIC 1. 型紙から **JSON スキーマを自動で作る**（`model_json_schema()`）。Step 2 で手書きしたものと同じものができる
+# MAGIC 2. LLM の答えを **点検して受け取る**（`model_validate_json()`）。型が違えばエラーで教えてくれる
+# MAGIC 3. 受け取ったデータを `review.rating` のように、**項目名で扱える**
+# MAGIC
+# MAGIC **見るところ**: 自動で作られた JSON スキーマが Step 2 の手書きのものと同じ内容になっていること。受け取った結果を `review.product_name` のように取り出せること。
+
+# COMMAND ----------
+
+# DBTITLE 1,Pydantic で型紙を書く（JSON スキーマは自動で作られる）
+class SimpleReview(BaseModel):
+    """1件のレビューから取り出す、簡単な項目の型紙"""
+    product_name: str = Field(description="製品名")
+    rating: int = Field(description="評価スコア（1から5の整数値、5が最高評価）")
+    sentiment: Literal["positive", "negative", "neutral"] = Field(description="全体的な感情")
+
+print("【Pydantic が自動で作った JSON スキーマ】")
+print(json.dumps(SimpleReview.model_json_schema(), indent=2, ensure_ascii=False))
+
+# COMMAND ----------
+
+# DBTITLE 1,Pydantic の型紙で Structured Output（受け取りと点検も Pydantic で）
+response = client.chat.completions.create(
+    model=MODEL_NAME,
+    messages=[
+        {"role": "system", "content": "あなたは顧客レビューから情報を抽出する専門家です。ratingは必ず1から5の整数値で、1が最低、5が最高です。"},
+        {"role": "user", "content": f"以下のレビューから情報を抽出してください:\n\n{sample_review_1}"},
+    ],
+    response_format={
+        "type": "json_schema",
+        "json_schema": {"name": "simple_review", "schema": SimpleReview.model_json_schema(), "strict": True},
+    },
+    temperature=0.0,
+    reasoning_effort="low",
+)
+
+review = SimpleReview.model_validate_json(get_text(response))  # 型紙どおりか点検しながら受け取る
+print("製品名:", review.product_name)
+print("評価  :", review.rating)
+print("感情  :", review.sentiment)
+
+# COMMAND ----------
+
+# DBTITLE 1,型紙に合わないデータは、Pydantic がエラーで止めてくれる
+from pydantic import ValidationError
+
+bad_answer = '{"product_name": "イヤホン", "rating": "五", "sentiment": "とても良い"}'  # 評価が数字でなく、感情も3つのどれでもない
+try:
+    SimpleReview.model_validate_json(bad_answer)
+except ValidationError as e:
+    print("型紙に合わないデータが見つかりました:")
+    for err in e.errors():
+        print(f"  - 項目 {err['loc'][0]}: {err['msg']}")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### 💡 3つのやり方のまとめ
+# MAGIC | やり方 | 形がそろうか | 書く量 | 受け取ったあとの点検 |
+# MAGIC |---|---|---|---|
+# MAGIC | Step 1: プロンプトで頼むだけ | そろわないことがある | 少ない | 自分で書く |
+# MAGIC | Step 2: JSON スキーマを手で書く | 必ずそろう | 多い（間違えやすい） | 自分で書く |
+# MAGIC | Step 3: Pydantic で書く | 必ずそろう | 少ない | Pydantic がやってくれる |
+# MAGIC
+# MAGIC 実際のアプリケーションでは、Step 3 のやり方がよく使われます。この後の Step でも Pydantic を使います。
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Step 4: 詳しい型紙を作る
+# MAGIC
+# MAGIC **この Step でやること**: Step 3 より項目の多い型紙を作り、3件のレビューを用意します。新しく増える項目は次のとおりです。
 # MAGIC - `features`: 音質・バッテリーなど、機能ごとの評価の一覧。1つ1つがさらに「機能名・言及されたか・評価・コメント」を持つ、入れ子の形です
 # MAGIC - `key_issues` / `key_praises`: 問題点と長所の一覧
 # MAGIC - `would_recommend`: 人に勧めるか（はい／いいえ）
@@ -250,7 +375,7 @@ print(f"【{len(sample_reviews)}件のレビューサンプルを準備しまし
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 3: 3件のレビューを順番に分析する
+# MAGIC ## Step 5: 3件のレビューを順番に分析する
 # MAGIC
 # MAGIC **この Step でやること**: 1件のレビューを分析する関数 `analyze_review` を作り、3件のレビューに順番に使います。システムプロンプトには、評価の付け方（1〜5 の意味）や緊急度の判断の基準を書いています。
 # MAGIC
@@ -358,7 +483,7 @@ for review in sample_reviews:
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 4: 結果を表にして集計する
+# MAGIC ## Step 6: 結果を表にして集計する
 # MAGIC
 # MAGIC **この Step でやること**: 3件の分析結果を、**DataFrame**（Python で表を扱うための形。pandas というライブラリを使います）に並べ、平均評価、感情の内訳、勧める人の割合、急いで対応すべきレビューの数を計算します。
 # MAGIC
@@ -416,7 +541,7 @@ if len(urgent_reviews) > 0:
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 5: 取り出した結果を点検する
+# MAGIC ## Step 7: 取り出した結果を点検する
 # MAGIC
 # MAGIC **この Step でやること**: 取り出した結果に、おかしなところがないかを点検する関数を作って使います。このような点検を **バリデーション** と呼びます。点検する内容は次のとおりです。
 # MAGIC - 評価が 1〜5 の範囲に入っているか
@@ -472,7 +597,7 @@ for review in analyzed_reviews:
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 6: SQL の AI 関数で、テーブルのデータをまとめて処理する
+# MAGIC ## Step 8: SQL の AI 関数で、テーブルのデータをまとめて処理する
 # MAGIC
 # MAGIC ここまでは、Python から1件ずつ LLM を呼び出しました。実際の業務では、何千件、何万件ものデータがテーブルに入っていて、それをまとめて処理したいことがよくあります。
 # MAGIC
@@ -488,7 +613,7 @@ for review in analyzed_reviews:
 # MAGIC `ai_classify` などの用途の決まった関数は、モデルやプロンプトを自分で書かなくても使えます。
 # MAGIC
 # MAGIC **この Step でやること**:
-# MAGIC 1. データを保存する場所を作ります。Databricks では、テーブルを「カタログ」（いちばん大きな入れ物）→「スキーマ」（その中の区切り）→「テーブル」の3段階の場所に保存します。ここでの「スキーマ」は保存場所の区切りのことで、Step 1 の JSON スキーマ（型紙）とは別のものです
+# MAGIC 1. データを保存する場所を作ります。Databricks では、テーブルを「カタログ」（いちばん大きな入れ物）→「スキーマ」（その中の区切り）→「テーブル」の3段階の場所に保存します。ここでの「スキーマ」は保存場所の区切りのことで、Step 3 の JSON スキーマ（型紙）とは別のものです
 # MAGIC 2. 8件のレビューをテーブルに保存します
 # MAGIC 3. 用途の決まった AI 関数で、感情・話題・良い点と悪い点を一度に判定します
 # MAGIC 4. `ai_query()` と `responseFormat` で、型紙どおりの JSON を作り、列に分けて新しいテーブルに保存します
@@ -546,7 +671,7 @@ FROM {table_name}
 # COMMAND ----------
 
 # DBTITLE 1,ai_query() で Structured Output（responseFormat）
-# responseFormat に回答の型紙を書くと、Step 1〜3 の response_format と同じように、回答の形が決まる
+# responseFormat に回答の型紙を書くと、Step 2〜5 の response_format と同じように、回答の形が決まる
 result_df = spark.sql(f"""
 SELECT
   review_id,
@@ -631,7 +756,7 @@ display(spark.table(f"{table_name}_stream_sentiment"))
 # MAGIC
 # MAGIC | 方法 | 向いている場面 | よいところ | 気をつけること |
 # MAGIC |------|----------|---------|----------|
-# MAGIC | **Python から1件ずつ（Step 1〜5）** | 試しながら作るとき、アプリに組み込むとき | 細かい調整がしやすい | 件数が多いと時間がかかる |
+# MAGIC | **Python から1件ずつ（Step 1〜7）** | 試しながら作るとき、アプリに組み込むとき | 細かい調整がしやすい | 件数が多いと時間がかかる |
 # MAGIC | **用途の決まった AI 関数** | 感情の判定・分類・抽出などのよくある処理 | モデルもプロンプトも書かなくてよい | 細かい指示はできない |
 # MAGIC | **ai_query() + responseFormat** | 自分で決めた項目を大量のデータから取り出したいとき | SQL だけで書け、回答の形も決められる | プロンプトは自分で考える |
 # MAGIC | **ストリーミング** | 毎日データが増えるテーブル | 新しい行だけを処理できる | チェックポイントの管理が必要 |
